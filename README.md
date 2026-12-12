@@ -13,6 +13,9 @@ Windows binaries are in this repository. Pick the one your CPU supports:
 
 The network is built into the executable, so there is nothing else to download.
 
+Android ARM64 builds are provided by `.github/workflows/android.yml`. The portable build uses
+ARMv8-A NEON; a separate ARMv8.2-A DotProd build uses SDOT for the first NNUE projection.
+
 ## UCI options
 
 | Option | Default | Range | Meaning |
@@ -34,7 +37,7 @@ single translation unit, `src/main.cpp`, and builds with clang.
 
 - **Evaluation:** an NNUE network with HalfKAv2_hm input features and a 1024-wide accumulator per side, a pairwise
   product (1024 to 512 per side), and eight small output heads chosen by piece count, each with a skip connection.
-  Inference is quantised and uses AVX2 or AVX-512.
+  Inference is quantised and uses AVX2 or AVX-512 on x86, and NEON on Android ARM64; the DotProd build uses SDOT for the first projection.
 - **Search:** iterative-deepening principal-variation search with a lockless shared transposition table, null-move
   pruning, late-move reductions, singular extensions, futility and SEE pruning, history-based move ordering,
   quiescence search, pondering and Lazy SMP.
