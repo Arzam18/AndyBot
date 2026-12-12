@@ -110,7 +110,9 @@ else
   fi
 fi
 
-printf 'uci\nisready\nquit\n' | "$out" > "$report_dir/andybot-${variant}.smoke-test.txt"
-grep -q 'readyok' "$report_dir/andybot-${variant}.smoke-test.txt" || { cat "$report_dir/andybot-${variant}.smoke-test.txt"; echo "UCI readiness smoke test failed" >&2; exit 1; }
-
-echo "Built and verified $out"
+# This is a cross-compiled Android ARM64 executable. GitHub's ubuntu-latest
+# runner is x86_64, so attempting to execute the target binary here fails with
+# "Exec format error". Keep this job to static ELF/SIMD validation; run the UCI
+# smoke test on an ARM64 Android device or ARM64 emulator after downloading it.
+echo "Skipping UCI runtime smoke test: Android ARM64 binary cannot run on this x86_64 runner."
+echo "Built and statically verified $out"
