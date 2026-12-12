@@ -23,9 +23,7 @@ jobs:
       - name: Set up Android NDK r27c
         uses: android-actions/setup-android@v4
         with:
-          packages: |
-            platform-tools
-            ndk;27.2.12479018
+          packages: 'platform-tools ndk;27.2.12479018'
 
       - name: Build and verify
         run: |
