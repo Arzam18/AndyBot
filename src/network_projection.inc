@@ -29,6 +29,37 @@ void project_l1(const std::int8_t* weights, const std::uint8_t* x,
         _mm512_storeu_ps(out + o, _mm512_max_ps(_mm512_setzero_ps(), v));
     };
     finish(0, _mm512_add_epi32(a0,b0)); finish(16, _mm512_add_epi32(a1,b1));
+#elif defined(ANDYBOT_ARM_NEON)
+    // 8 independent accumulators cover all 32 projection outputs. Each input group
+    // contains four unsigned Q7 activations repeated per four signed weights.
+    int32x4_t acc[8];
+    for (int k = 0; k < 8; ++k) acc[k] = vdupq_n_s32(0);
+    for (std::size_t g = 0; g < 256; ++g) {
+        std::uint32_t packed;
+        std::memcpy(&packed, x + g * 4, sizeof(packed));
+        const int8x16_t input = vreinterpretq_s8_u32(vdupq_n_u32(packed));
+        const std::int8_t* row = weights + g * 128;
+        for (int k = 0; k < 8; ++k) {
+            const int8x16_t w = vld1q_s8(row + k * 16);
+#if defined(__ARM_FEATURE_DOTPROD)
+            acc[k] = vdotq_s32(acc[k], input, w);
+#else
+            const int16x8_t lo = vmull_s8(vget_low_s8(input), vget_low_s8(w));
+            const int16x8_t hi = vmull_s8(vget_high_s8(input), vget_high_s8(w));
+            const int32x4_t pair_lo = vpaddlq_s16(lo);
+            const int32x4_t pair_hi = vpaddlq_s16(hi);
+            acc[k] = vaddq_s32(acc[k], vpaddq_s32(pair_lo, pair_hi));
+#endif
+        }
+    }
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 8; ++k) {
+        const int o = k * 4;
+        float32x4_t v = vmulq_n_f32(vcvtq_f32_s32(acc[k]), 1.0f / 127.0f);
+        v = vmulq_f32(v, vld1q_f32(scales + o));
+        v = vaddq_f32(v, vld1q_f32(bias + o));
+        vst1q_f32(out + o, vmaxq_f32(zero, v));
+    }
 #else
     __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
     const auto ones = _mm256_set1_epi16(1);

@@ -40,7 +40,23 @@
         if (idx < 0 || idx >= static_cast<int>(N_FEATURES)) return;
         const std::int8_t* row = table.data() + static_cast<std::size_t>(idx) * EMB_DIM;
         std::int16_t* outp = out.data();
-#if defined(__AVX2__)
+#if defined(ANDYBOT_ARM_NEON)
+        const bool add = sign > 0.0f;
+        std::size_t j = 0;
+        for (; j + 16 <= EMB_DIM; j += 16) {
+            const int8x16_t packed = vld1q_s8(row + j);
+            const int16x8_t lo = vmovl_s8(vget_low_s8(packed));
+            const int16x8_t hi = vmovl_s8(vget_high_s8(packed));
+            int16x8_t out_lo = vld1q_s16(outp + j);
+            int16x8_t out_hi = vld1q_s16(outp + j + 8);
+            out_lo = add ? vaddq_s16(out_lo, lo) : vsubq_s16(out_lo, lo);
+            out_hi = add ? vaddq_s16(out_hi, hi) : vsubq_s16(out_hi, hi);
+            vst1q_s16(outp + j, out_lo);
+            vst1q_s16(outp + j + 8, out_hi);
+        }
+        for (; j < EMB_DIM; ++j)
+            outp[j] = static_cast<std::int16_t>(outp[j] + (add ? int(row[j]) : -int(row[j])));
+#elif defined(__AVX2__)
         const bool add = sign > 0.0f;
         std::size_t j = 0;
         for (; j + 32 <= EMB_DIM; j += 32) {
@@ -382,7 +398,23 @@
                                        const std::array<int, 3>& indices,
                                        const std::array<int, 3>& signs) const {
             std::size_t j = 0;
-#if defined(__AVX2__)
+#if defined(ANDYBOT_ARM_NEON)
+            for (; j + 16 <= EMB_DIM; j += 16) {
+                int16x8_t lo = vld1q_s16(src.data() + j);
+                int16x8_t hi = vld1q_s16(src.data() + j + 8);
+                for (int d = 0; d < 3; ++d) {
+                    if (indices[d] < 0) continue;
+                    const std::int8_t* row = table.data() + static_cast<std::size_t>(indices[d]) * EMB_DIM + j;
+                    const int8x16_t bytes = vld1q_s8(row);
+                    const int16x8_t delta_lo = vmovl_s8(vget_low_s8(bytes));
+                    const int16x8_t delta_hi = vmovl_s8(vget_high_s8(bytes));
+                    if (signs[d] > 0) { lo = vaddq_s16(lo, delta_lo); hi = vaddq_s16(hi, delta_hi); }
+                    else { lo = vsubq_s16(lo, delta_lo); hi = vsubq_s16(hi, delta_hi); }
+                }
+                vst1q_s16(dst.data() + j, lo);
+                vst1q_s16(dst.data() + j + 8, hi);
+            }
+#elif defined(__AVX2__)
             for (; j + 16 <= EMB_DIM; j += 16) {
                 __m256i value = _mm256_loadu_si256(
                     reinterpret_cast<const __m256i*>(src.data() + j));
@@ -973,7 +1005,19 @@
             }
             _mm512_storeu_ps(second.data(), a);
             _mm512_storeu_ps(second.data() + 16, b);
-#else
+#elif defined(ANDYBOT_ARM_NEON)
+            float32x4_t acc[8];
+            for (int block = 0; block < 8; ++block)
+                acc[block] = vld1q_f32(hd.l2_bias.data() + block * 4);
+            for (std::size_t i = 0; i < 64; ++i) {
+                const float32x4_t x = vdupq_n_f32(first[i]);
+                const float* row = hd.l2_weights_t.data() + i * 32;
+                for (int block = 0; block < 8; ++block)
+                    acc[block] = vfmaq_f32(acc[block], x, vld1q_f32(row + block * 4));
+            }
+            for (int block = 0; block < 8; ++block)
+                vst1q_f32(second.data() + block * 4, acc[block]);
+#elif defined(__AVX2__)
             auto a = _mm256_loadu_ps(hd.l2_bias.data());
             auto b = _mm256_loadu_ps(hd.l2_bias.data() + 8);
             auto c = _mm256_loadu_ps(hd.l2_bias.data() + 16);
@@ -995,6 +1039,13 @@
             }
             _mm256_storeu_ps(second.data(), a); _mm256_storeu_ps(second.data() + 8, b);
             _mm256_storeu_ps(second.data() + 16, c); _mm256_storeu_ps(second.data() + 24, d);
+#else
+            for (std::size_t j = 0; j < 32; ++j) {
+                float sum = hd.l2_bias[j];
+                for (std::size_t i = 0; i < 64; ++i)
+                    sum += first[i] * hd.l2_weights_t[i * 32 + j];
+                second[j] = sum;
+            }
 #endif
             value = hd.out_bias;
             for (std::size_t i = 0; i < 64; ++i)

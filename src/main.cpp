@@ -35,7 +35,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define ANDYBOT_ARM_NEON 1
+#else
 #include <immintrin.h>
+#endif
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -50,6 +55,12 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+// The source uses MSVC's spelling for two small hot-path functions. Keep it
+// portable when built with the Android NDK's upstream Clang driver.
+#if !defined(_MSC_VER) && !defined(__forceinline)
+#define __forceinline inline
+#endif
 
 // The network file is linked into the executable. The path is relative to the directory the compiler runs in
 // (the repository root); override it with -DANDYBOT_NET_PATH="\"path\"".
