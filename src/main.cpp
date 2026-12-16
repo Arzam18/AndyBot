@@ -8,16 +8,18 @@
 
 // main.cpp - the whole engine is this one translation unit; it includes the other files in this directory.
 //   board.inc, movegen.inc          position, attacks, move generation
-//   network*.inc, eval*.inc         NNUE evaluation (HalfKAv2_hm features, incremental accumulators)
+//   network*.inc                    NNUE evaluation (HalfKAv2_hm-style features, incremental accumulators); network.inc
+//                                   also holds the shared types and the number and word parsing
+//   eval*.inc                       evaluation entry points, threat maps, UCI move parsing, repetition checks
 //   search.inc, history.inc, tt.inc alpha-beta search, move ordering, hash table
 //   params.inc                      the search's numbers
+//   search_score.hpp                mate scores stored in the hash table
 //   clock_plan.hpp, root_window.hpp time management and aspiration windows
 //   engine_*.inc, uci.inc           engine object, threads, UCI protocol
 // Build from the repository root, for example:
-//   clang++ -std=c++17 -O3 -flto -ffp-contract=off -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -mlzcnt -mf16c src/main.cpp -o andybot
+//   clang++ -std=c++17 -O3 -flto -ffp-contract=off -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -mlzcnt -mf16c -pthread src/main.cpp -o andybot
 
-// One switch for the CPU-specific code paths: the AVX-512 build (F, BW, DQ, VL, VNNI) or the AVX2 build.
-// These are the two tested configurations; every kernel below picks its variant from this.
+// The two supported builds: AVX-512 (F, BW, DQ, VL, VNNI) or AVX2. Every CPU-specific kernel keys off this.
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
 #define ANDYBOT_AVX512 1
 #else
@@ -33,10 +35,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
+#include <functional>
 #include <immintrin.h>
-#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -45,11 +45,34 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <streambuf>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
+#include <pthread.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+// Large tables (the hash table, the feature tables) are placed on 2 MB boundaries and, on Linux, marked for
+// transparent huge pages: fewer TLB misses on their random accesses.
+constexpr std::size_t HUGE_PAGE_BYTES = std::size_t{2} << 20;
+inline std::size_t table_alignment(std::size_t bytes, std::size_t alignment) noexcept {
+    return bytes >= HUGE_PAGE_BYTES ? HUGE_PAGE_BYTES : alignment;
+}
+inline void* allocate_table(std::size_t bytes, std::size_t alignment) {
+    alignment = table_alignment(bytes, alignment);
+    void* p = ::operator new(bytes, std::align_val_t(alignment));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (alignment == HUGE_PAGE_BYTES)
+        madvise(p, bytes & ~(HUGE_PAGE_BYTES - 1), MADV_HUGEPAGE);  // whole huge pages inside the block
+#endif
+    return p;
+}
+inline void free_table(void* p, std::size_t bytes, std::size_t alignment) noexcept {
+    ::operator delete(p, std::align_val_t(table_alignment(bytes, alignment)));
+}
 
 // The network file is linked into the executable. The path is relative to the directory the compiler runs in
 // (the repository root); override it with -DANDYBOT_NET_PATH="\"path\"".
@@ -76,48 +99,30 @@ extern const unsigned char andybot_net_end[];
 }
 
 #include "search_score.hpp"
-#include "time_manager.hpp"
 #include "clock_plan.hpp"
 #include "root_window.hpp"
 
 namespace {
 
-#ifndef ANDYBOT_DENSE_WIDTH
-#define ANDYBOT_DENSE_WIDTH 48
-#endif
-#ifndef ANDYBOT_DEFAULT_MOVE_OVERHEAD_MS
-#define ANDYBOT_DEFAULT_MOVE_OVERHEAD_MS 30
-#endif
-
-// Release builds intended for single-CPU tournaments must not silently start
-// extra search workers when the GUI leaves Threads at its default.  Existing
-// lab/Lichess targets retain their historical default unless they override it.
+// Default for the Threads option; override with -DANDYBOT_DEFAULT_THREADS=N.
 #ifndef ANDYBOT_DEFAULT_THREADS
 #define ANDYBOT_DEFAULT_THREADS 1
 #endif
 
-constexpr std::uint32_t N_FEATURES = 24576;    // HalfKAv2_hm = 64*12*64/2 (SF nnue-pytorch DLL flavor, NUM_PT=12)
-constexpr std::uint32_t EMB_DIM = 1024;        // HalfKAv2_hm encodes more per feature
-constexpr std::uint32_t L1_IN = 1024;         // pairwise mul halves EMB_DIM (1024→512/side), concat = 1024
-constexpr std::uint32_t PAIRWISE_HALF = EMB_DIM / 2;   // 512 per side after pairwise mul
-constexpr std::uint32_t L1_OUT = ANDYBOT_DENSE_WIDTH;
-static_assert(L1_OUT >= 8 && L1_OUT % 8 == 0,
-              "dense width must be a positive multiple of eight");
-constexpr int REPETITION_CONTEMPT_MAX_CP = 120;
-constexpr int REPETITION_CONTEMPT_DIVISOR = 8;
+constexpr std::uint32_t N_FEATURES = 24576;    // HalfKAv2_hm with 12 piece planes = 64*12*64/2 (nnue-pytorch's has 11)
+constexpr std::uint32_t EMB_DIM = 1024;        // accumulator width per perspective
+constexpr std::uint32_t L1_IN = EMB_DIM;      // the pairwise product halves each side (1024→512); both sides concatenated
+constexpr std::uint32_t PAIRWISE_HALF = EMB_DIM / 2;
+constexpr std::uint32_t L1_OUT = 32;          // first-layer outputs per head
 
-#ifndef ANDYBOT_EVAL_CACHE_BITS
-#define ANDYBOT_EVAL_CACHE_BITS 16
-#endif
-#ifndef ANDYBOT_EVAL_CACHE_WAYS
-#define ANDYBOT_EVAL_CACHE_WAYS 2
-#endif
+constexpr int EVAL_CACHE_BITS = 16;           // 2^16 sets of two entries
+constexpr int DEFAULT_MOVE_OVERHEAD_MS = 30;
 
 // =============================================================================
 // BITBOARD INFRASTRUCTURE
 // Square layout: bit i represents the square at file (i%8), rank (i/8).
 //   a1=0, b1=1, ..., h1=7, a2=8, ..., h8=63   (matches mailbox sq indexing).
-// Color codes: 0 = WHITE, 1 = BLACK (matches existing engine constants).
+// Color codes: 0 = WHITE, 1 = BLACK (as in board.inc).
 // Piece kind codes (bb-side, distinct from the mailbox char encoding):
 //   0=pawn, 1=knight, 2=bishop, 3=rook, 4=queen, 5=king
 // =============================================================================
@@ -125,47 +130,20 @@ namespace bb {
 
 using Bitboard = std::uint64_t;
 
-// File / rank masks
 constexpr Bitboard FILE_A_BB = 0x0101010101010101ULL;
-constexpr Bitboard FILE_B_BB = FILE_A_BB << 1;
-constexpr Bitboard FILE_C_BB = FILE_A_BB << 2;
-constexpr Bitboard FILE_D_BB = FILE_A_BB << 3;
-constexpr Bitboard FILE_E_BB = FILE_A_BB << 4;
-constexpr Bitboard FILE_F_BB = FILE_A_BB << 5;
-constexpr Bitboard FILE_G_BB = FILE_A_BB << 6;
 constexpr Bitboard FILE_H_BB = FILE_A_BB << 7;
 constexpr Bitboard NOT_FILE_A = ~FILE_A_BB;
 constexpr Bitboard NOT_FILE_H = ~FILE_H_BB;
-constexpr Bitboard NOT_FILE_AB = ~(FILE_A_BB | FILE_B_BB);
-constexpr Bitboard NOT_FILE_GH = ~(FILE_G_BB | FILE_H_BB);
 
 constexpr Bitboard RANK_1_BB = 0xFFULL;
 constexpr Bitboard RANK_2_BB = RANK_1_BB << 8;
 constexpr Bitboard RANK_3_BB = RANK_1_BB << 16;
-constexpr Bitboard RANK_4_BB = RANK_1_BB << 24;
-constexpr Bitboard RANK_5_BB = RANK_1_BB << 32;
 constexpr Bitboard RANK_6_BB = RANK_1_BB << 40;
 constexpr Bitboard RANK_7_BB = RANK_1_BB << 48;
 constexpr Bitboard RANK_8_BB = RANK_1_BB << 56;
 
-// Bit utilities (compiler intrinsics for speed)
-inline int lsb(Bitboard b) {
-#ifdef _MSC_VER
-    unsigned long idx;
-    _BitScanForward64(&idx, b);
-    return static_cast<int>(idx);
-#else
-    return __builtin_ctzll(b);
-#endif
-}
-
-inline int popcount(Bitboard b) {
-#ifdef _MSC_VER
-    return static_cast<int>(__popcnt64(b));
-#else
-    return __builtin_popcountll(b);
-#endif
-}
+inline int lsb(Bitboard b) { return __builtin_ctzll(b); }
+inline int popcount(Bitboard b) { return __builtin_popcountll(b); }
 
 inline int pop_lsb(Bitboard& b) {
     const int s = lsb(b);
@@ -175,10 +153,10 @@ inline int pop_lsb(Bitboard& b) {
 
 constexpr Bitboard sq_bb(int sq) { return 1ULL << sq; }
 
-// Precomputed attacks for non-sliding pieces (filled by init_bb()).
+// Precomputed attacks for non-sliding pieces (filled by bb::init_all()).
 Bitboard KNIGHT_ATTACKS[64];
 Bitboard KING_ATTACKS[64];
-Bitboard PAWN_ATTACKS[2][64];   // [color][sq] — squares the pawn ATTACKS (not pushes)
+Bitboard PAWN_ATTACKS[2][64];   // [color][sq]
 
 void init_knight_attacks() {
     static constexpr int off[8][2] = {
@@ -228,24 +206,23 @@ void init_pawn_attacks() {
 
 // =============================================================================
 // MAGIC BITBOARDS for sliding pieces (bishop, rook).
-// Magic numbers from the public-domain Pradyumna Kannan / Tord Romstad set,
-// widely verified across open-source engines (Stockfish, etc.).
+// Magic numbers from the public-domain Pradyumna Kannan / Tord Romstad set.
 // =============================================================================
 
 struct Magic {
     Bitboard mask;        // relevant occupancy bits for this square
-    Bitboard magic;       // multiplier for the hash
+    Bitboard magic;
     int      shift;       // 64 - popcount(mask)
     Bitboard* attacks;    // pointer into BISHOP_TABLE / ROOK_TABLE
 };
 
 Magic BISHOP_MAGICS[64];
 Magic ROOK_MAGICS[64];
-// Sized large enough for any magic-num set (bishop ~5KB, rook ~800KB).
+// One slot per occupancy subset of each square's mask, packed square by square: 5248 bishop entries (41 KB) and
+// 102400 rook entries (800 KB).
 Bitboard BISHOP_TABLE[5248];
 Bitboard ROOK_TABLE[102400];
 
-// Magic numbers - verified from the public-domain Stockfish-compatible set.
 constexpr Bitboard ROOK_MAGIC_NUMS[64] = {
     0xa8002c000108020ULL,  0x6c00049b0002001ULL,  0x100200010090040ULL, 0x2480041000800801ULL,
     0x280028004000800ULL,  0x900410008040022ULL,  0x280020001001080ULL, 0x2880002041000080ULL,
@@ -284,8 +261,7 @@ constexpr Bitboard BISHOP_MAGIC_NUMS[64] = {
     0x1000042304105ULL,    0x10008830412a00ULL,   0x2520081090008908ULL, 0x40102000a0a60140ULL,
 };
 
-// Compute the relevant occupancy mask for a sliding piece on `sq`.
-// (All bits that could affect the attack set, EXCLUDING edge squares of each ray.)
+// Relevant occupancy: the squares on each ray that can block, excluding the ray's edge square.
 Bitboard rook_mask(int sq) {
     Bitboard m = 0;
     const int r = sq >> 3, f = sq & 7;
@@ -306,7 +282,7 @@ Bitboard bishop_mask(int sq) {
     return m;
 }
 
-// Compute attacks given an occupancy by ray-casting (SLOW — used only at init).
+// Ray-cast reference attacks, used only at init.
 Bitboard rook_attacks_slow(int sq, Bitboard occ) {
     Bitboard a = 0;
     const int r = sq >> 3, f = sq & 7;
@@ -327,8 +303,6 @@ Bitboard bishop_attacks_slow(int sq, Bitboard occ) {
     return a;
 }
 
-// Iterate every subset of `mask` by Carry-Rippler trick.
-// Used at init to populate magic attack tables.
 void init_magic_for_square(int sq, bool is_bishop) {
     Magic& m = is_bishop ? BISHOP_MAGICS[sq] : ROOK_MAGICS[sq];
     m.mask  = is_bishop ? bishop_mask(sq) : rook_mask(sq);
@@ -346,12 +320,11 @@ void init_magic_for_square(int sq, bool is_bishop) {
         const std::size_t idx = (occ * m.magic) >> m.shift;
 #endif
         m.attacks[idx] = attacks;
-        occ = (occ - m.mask) & m.mask;  // next subset of mask
+        occ = (occ - m.mask) & m.mask;  // Carry-Rippler: next subset of mask
     } while (occ != 0);
 }
 
 void init_magics() {
-    // Allocate slots in the global tables sequentially per square.
     Bitboard* b_ptr = BISHOP_TABLE;
     Bitboard* r_ptr = ROOK_TABLE;
     for (int sq = 0; sq < 64; ++sq) {
@@ -359,9 +332,6 @@ void init_magics() {
         ROOK_MAGICS[sq].attacks   = r_ptr;
         const int b_size = 1 << popcount(bishop_mask(sq));
         const int r_size = 1 << popcount(rook_mask(sq));
-        // Zero the slice (Carry-Rippler may not visit every index).
-        for (int i = 0; i < b_size; ++i) b_ptr[i] = 0;
-        for (int i = 0; i < r_size; ++i) r_ptr[i] = 0;
         init_magic_for_square(sq, true);
         init_magic_for_square(sq, false);
         b_ptr += b_size;

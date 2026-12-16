@@ -29,11 +29,8 @@
         }
     };
 
-    static constexpr int TT_NO_STATIC_EVAL = 32767;
-    // Search generation in the top 4 bits of the packed word (unused by the
-    // TT_STATIC_EVAL layout, which ends at bit 59).
-    static constexpr int TT_GEN_SHIFT = 60;
-    static constexpr int TT_GEN_MASK = 0xF;
+    // Packed word: depth bits 0-9, score 10-25, move key 26-41, static eval 42-57, bound 58-59. The search adds a PV
+    // flag (bit 60) and the entry's age (bits 61-63).
 
     static std::uint64_t tt_pack(int depth, int score, int best_key,
                                  int static_eval, std::uint8_t bound) {
@@ -63,19 +60,33 @@
     }
 
     void init_tt(int mb) {
-        tt_mb_ = std::max(1, mb);
-        const std::size_t bytes = static_cast<std::size_t>(tt_mb_) * 1024ULL * 1024ULL;
+        // The largest power-of-two number of buckets that fits in mb megabytes (mb >= 1).
+        const std::size_t bytes = static_cast<std::size_t>(mb) * 1024ULL * 1024ULL;
         std::size_t buckets = 1;
-        while ((buckets * sizeof(TTBucket)) <= bytes && buckets < (1ULL << 28)) buckets <<= 1;
-        if (buckets > 1) buckets >>= 1;
-        if (buckets < 256) buckets = 256;
-        tt_ = std::shared_ptr<TTBucket[]>(new TTBucket[buckets]());
+        while (2 * buckets * sizeof(TTBucket) <= bytes) buckets <<= 1;
+        tt_.reset();  // free the old table first (the helpers hold a copy too)
+        for (auto& h : helpers_) h->tt_.reset();
+        TTBucket* table = nullptr;
+        while (table == nullptr) {  // if the memory is not there, halve the size
+            try {
+                table = static_cast<TTBucket*>(allocate_table(buckets * sizeof(TTBucket), alignof(TTBucket)));
+            } catch (const std::bad_alloc&) {
+                if (buckets == 1) throw;
+                buckets >>= 1;
+            }
+        }
+        if (buckets * sizeof(TTBucket) * 2 <= bytes)
+            uci_send("info string Hash: only " + std::to_string((buckets * sizeof(TTBucket)) >> 20) + " MB available\n");
+        const std::size_t table_bytes = buckets * sizeof(TTBucket);
+        for (std::size_t b = 0; b < buckets; ++b) new (&table[b]) TTBucket();
+        tt_ = std::shared_ptr<TTBucket[]>(table, [table_bytes](TTBucket* t) {
+            free_table(t, table_bytes, alignof(TTBucket));
+        });
         tt_bucket_count_ = buckets;
         tt_bucket_mask_ = buckets - 1;
     }
 
     void clear_tt() {
-        if (!tt_) return;
         for (std::size_t b = 0; b < tt_bucket_count_; ++b) {
             TTBucket& bucket = tt_[b];
             for (int i = 0; i < TT_BUCKET_N; ++i) {
@@ -86,19 +97,12 @@
     }
 
     inline void tt_prefetch(std::uint64_t h) const noexcept {
-#if defined(__AVX2__)
-        if (tt_) {
-            _mm_prefetch(reinterpret_cast<const char*>(
-                &tt_[static_cast<std::size_t>(h) & tt_bucket_mask_]), _MM_HINT_T0);
-        }
-#else
-        (void)h;
-#endif
+        _mm_prefetch(reinterpret_cast<const char*>(&tt_[static_cast<std::size_t>(h) & tt_bucket_mask_]), _MM_HINT_T0);
     }
 
 
-    void tt_store(std::uint64_t h, const TTEntry& entry, int ply) {
-        if (!tt_) return;
+    // Root entries only (ply 0): the score is stored as it is, with no mate-distance adjustment.
+    void tt_store_root(std::uint64_t h, const TTEntry& entry) {
         TTBucket& bucket = tt_[static_cast<std::size_t>(h) & tt_bucket_mask_];
         int replace = 0;
         int min_depth = INT_MAX;
@@ -108,8 +112,7 @@
             if (d == 0) { replace = i; break; }
             if ((kxd ^ d) == h) {
                 const int existing_depth = tt_packed_depth(d);
-                if (entry.depth >= existing_depth || entry.bound == TT_EXACT
-                    ) {
+                if (entry.depth >= existing_depth || entry.bound == TT_EXACT) {
                     replace = i;
                     break;
                 }
@@ -121,10 +124,9 @@
                 replace = i;
             }
         }
-        const int tt_score = andybot::search_score::to_tt(entry.score, ply, MATE, MAX_PLY);
-        const std::uint64_t packed = tt_pack(entry.depth, tt_score, entry.best_key,
-                                             entry.static_eval, entry.bound)
-            ;
+        // A root entry is a PV node written in this search.
+        const std::uint64_t packed = tt_pack(entry.depth, entry.score, entry.best_key, entry.static_eval, entry.bound)
+                                     | (1ULL << 60) | age_bits();
         tt_word_store(bucket.data[replace], packed);
         tt_word_store(bucket.key_xor_data[replace], h ^ packed);
     }

@@ -6,8 +6,6 @@
 // implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
 // (the LICENSE file) for details. Credits to the engines AndyBot builds on are in README.md.
 
-#define PROMO_UPPER(p) (piece_info(p).upper)
-#define PROMO_LOWER(p) (piece_info(p).lower)
 constexpr int WHITE = 0;
 constexpr int BLACK = 1;
 constexpr std::uint8_t CWK = 1 << 0;
@@ -70,13 +68,8 @@ const std::array<std::uint64_t, 64> ZOBRIST_EP = []() {
 
 const std::uint64_t ZOBRIST_STM = splitmix64(0x5f8e6a44d31c0b29ULL);
 
-#if ANDYBOT_AVX512
-// 8-byte aligned Move: one load/store per copy (the 7-byte form stalled store forwarding on every picker return).
+// 8-byte aligned Move: copied with a single load and store.
 struct alignas(8) Move {
-#else
-struct Move {
-#endif
-#if ANDYBOT_AVX512
     std::int8_t from = -1;
     std::int8_t to = -1;
     char promo = 0;
@@ -84,33 +77,20 @@ struct Move {
     bool ep = false;
     bool castle = false;
     bool dbl = false;
-    std::uint8_t pad_ = 0;
 
     constexpr Move() noexcept = default;
     constexpr Move(int f, int t, char p, bool c, bool e, bool cs, bool d) noexcept
         : from(static_cast<std::int8_t>(f)), to(static_cast<std::int8_t>(t)),
           promo(p), cap(c), ep(e), castle(cs), dbl(d) {}
-#else
-    int from = -1;
-    int to = -1;
-    char promo = 0;
-    bool cap = false;
-    bool ep = false;
-    bool castle = false;
-    bool dbl = false;
-#endif
 };
 
-// Stack-allocated, fixed-capacity move list. Chess positions max out at ~218
-// pseudo-legal moves; 256 is the conservative ceiling used throughout the
-// engine ecosystem. Exposes a minimal vector-like API so call sites that
-// previously held std::vector<Move> can swap in MoveList with no other change.
-// Replaces a per-ply heap allocation (which hits the allocator several times
-// at every recursive search call).
+// Fixed-capacity move list: generating moves at a search node needs no heap allocation.
 struct MoveList {
-    // The proven maximum number of legal chess moves is 218. Pseudo-legal
-    // generation can include illegal king/pin moves, so retain six spare slots.
-    static constexpr std::size_t CAPACITY = 224;
+    // Any material (parse_fen asks only for one king per side): a square can be reached by at most 16 moves, the
+    // nearest piece on each of its 8 lines and 8 knights, and a piece has at most 27 moves (the king 10, with
+    // castling). With n pieces that is at most min(27 * (n - 1) + 10, 16 * (64 - n)) <= 631, plus three more
+    // promotion pieces for each of at most 24 pawn moves to the last rank: 703.
+    static constexpr std::size_t CAPACITY = 703;
     static_assert(std::is_trivially_destructible_v<Move>,
                   "lazy MoveList storage requires trivial Move destruction");
     union Storage {
@@ -124,23 +104,12 @@ struct MoveList {
     inline const Move* data_ptr() const noexcept { return storage_.data; }
 
     inline std::size_t size() const noexcept { return size_; }
-    inline bool empty() const noexcept { return size_ == 0; }
-    inline void clear() noexcept { size_ = 0; }
     inline void resize(std::size_t n) noexcept { size_ = n; }
-    // reserve() is a no-op; capacity is fixed at construction.
-    inline void reserve(std::size_t) noexcept {}
 
     inline Move& operator[](std::size_t i) noexcept { return data_ptr()[i]; }
-    inline const Move& operator[](std::size_t i) const noexcept { return data_ptr()[i]; }
-    inline Move& front() noexcept { return data_ptr()[0]; }
-    inline const Move& front() const noexcept { return data_ptr()[0]; }
 
     inline void push_back(const Move& m) noexcept {
         ::new (static_cast<void*>(data_ptr() + size_)) Move(m);
-        ++size_;
-    }
-    inline void push_back(Move&& m) noexcept {
-        ::new (static_cast<void*>(data_ptr() + size_)) Move(std::move(m));
         ++size_;
     }
 
@@ -154,19 +123,15 @@ struct Undo {
     Move m;
     char moved = '.';
     char captured = '.';
-    // Piece-code cache for the incremental bitboard restore path. 255 means
-    // empty/invalid; otherwise code = color * 6 + kind.
+    // color * 6 + kind, or 255 for no piece.
     std::uint8_t moved_code = 255;
     std::uint8_t captured_code = 255;
     std::uint8_t castling = 0;
     int ep = -1;
     int halfmove = 0;
-    int fullmove = 1;
     int kw = -1;
     int kb = -1;
     std::uint64_t hash = 0ULL;
-    // Bitboard snapshot taken at the start of makemove. unmakemove restores
-    // these directly — much faster than recomputing incremental deltas in reverse.
 };
 
 struct Board {
@@ -175,7 +140,6 @@ struct Board {
     std::uint8_t castling = 0;
     int ep = -1;
     int halfmove = 0;
-    int fullmove = 1;
     int king[2] = {-1, -1};
     std::uint64_t hash = 0ULL;
 
@@ -186,31 +150,13 @@ struct Board {
     bb::Bitboard occ = 0;
 };
 
-// Map mailbox piece char -> (color, kind). kind: 0=P,1=N,2=B,3=R,4=Q,5=K.
-const std::array<std::int8_t, 128> PIECE_CODE = []() {
-    std::array<std::int8_t, 128> table{};
-    table.fill(-1);
-    table['P'] = 0; table['N'] = 1; table['B'] = 2;
-    table['R'] = 3; table['Q'] = 4; table['K'] = 5;
-    table['p'] = 6; table['n'] = 7; table['b'] = 8;
-    table['r'] = 9; table['q'] = 10; table['k'] = 11;
-    return table;
-}();
-
-inline int board_piece_code(char c) {
-    return piece_info(c).code;
-    const unsigned int index = static_cast<unsigned char>(c);
-    return index < PIECE_CODE.size() ? PIECE_CODE[index] : -1;
+// Mailbox piece char -> code = color * 6 + kind (kind: 0=P,1=N,2=B,3=R,4=Q,5=K), -1 otherwise. Indexes the
+// continuation and capture histories and the Zobrist piece keys.
+inline int piece_index(char p) {
+    return piece_info(p).code;
 }
 
-inline bool piece_to_bb_kind(char c, int& color_out, int& kind_out) {
-    const PieceInfo& info = piece_info(c);
-    color_out = info.color;
-    kind_out = info.kind;
-    return info.code >= 0;
-}
 
-// Rebuild bitboards from sq[] — call after parse_fen or any non-incremental change.
 void sync_bitboards(Board& b) {
     for (int c = 0; c < 2; ++c) {
         for (int k = 0; k < 6; ++k) b.pieces[c][k] = 0;
@@ -218,8 +164,9 @@ void sync_bitboards(Board& b) {
     }
     b.occ = 0;
     for (int sq = 0; sq < 64; ++sq) {
-        int color, kind;
-        if (piece_to_bb_kind(b.sq[sq], color, kind)) {
+        const PieceInfo& info = piece_info(b.sq[sq]);
+        if (info.code >= 0) {
+            const int color = info.color, kind = info.kind;
             const bb::Bitboard mask = bb::sq_bb(sq);
             b.pieces[color][kind] |= mask;
             b.color_occ[color] |= mask;
@@ -228,7 +175,6 @@ void sync_bitboards(Board& b) {
     }
 }
 
-std::uint64_t hashb(const Board& b);
 std::uint64_t compute_full_hash(const Board& b);
 
 constexpr int MAX_PLY = 256;
@@ -236,11 +182,13 @@ constexpr std::uint8_t TT_EXACT = 0;
 constexpr std::uint8_t TT_LOWER = 1;
 constexpr std::uint8_t TT_UPPER = 2;
 
+constexpr int TT_NO_STATIC_EVAL = 32767;
+
 struct TTEntry {
     int depth = -1;
     int score = 0;
     int best_key = -1;
-    int static_eval = 32767;
+    int static_eval = TT_NO_STATIC_EVAL;
     std::uint8_t bound = TT_EXACT;
 };
 
@@ -248,23 +196,8 @@ int file_of(int s) { return s & 7; }
 int rank_of(int s) { return s >> 3; }
 bool onb(int s) { return s >= 0 && s < 64; }
 
-bool isw(char p) { return p >= 'A' && p <= 'Z'; }
-bool isb(char p) { return p >= 'a' && p <= 'z'; }
-int col(char p) { if (isw(p)) return WHITE; if (isb(p)) return BLACK; return -1; }
-
-int pval(char p) {
-    return piece_info(p).pval;
-    switch (lower_piece_ascii(p)) {
-        case 'p': return 100;
-        case 'n': return 320;
-        case 'b': return 330;
-        case 'r': return 500;
-        case 'q': return 900;
-        default: return 0;
-    }
-}
 int promo_code(char p) {
-    switch (lower_piece_ascii(p)) {
+    switch (piece_info(p).lower) {
         case 'q': return 1;
         case 'r': return 2;
         case 'b': return 3;
@@ -276,21 +209,7 @@ int promo_code(char p) {
 int move_key(const Move& m) {
     return (m.from & 63) | ((m.to & 63) << 6) | ((promo_code(m.promo) & 7) << 12);
 }
-
-
-// Maps a piece char to a 0..11 index for continuation-history indexing.
-// Returns -1 for empty/unknown.
-inline int piece_index(char p) {
-    return board_piece_code(p);  // same 0..11 codes, -1 otherwise
-    switch (p) {
-        case 'P': return 0;  case 'N': return 1;  case 'B': return 2;
-        case 'R': return 3;  case 'Q': return 4;  case 'K': return 5;
-        case 'p': return 6;  case 'n': return 7;  case 'b': return 8;
-        case 'r': return 9;  case 'q': return 10; case 'k': return 11;
-        default:  return -1;
-    }
-}
-
+constexpr int MAX_MOVE_KEY = (4 << 12) | (63 << 6) | 63;  // the largest move_key
 
 std::string sq_to_uci(int s) {
     std::string o;
@@ -306,9 +225,8 @@ int uci_to_sq(const std::string& s) {
 }
 
 std::string mv_to_uci(const Move& m) {
-    if (!onb(m.from) || !onb(m.to)) return "0000";
     std::string s = sq_to_uci(m.from) + sq_to_uci(m.to);
-    if (m.promo) s.push_back(PROMO_LOWER(m.promo));
+    if (m.promo) s.push_back(piece_info(m.promo).lower);
     return s;
 }
 
@@ -327,9 +245,8 @@ bool parse_fen(const std::string& fen_in, Board& b) {
         int f = 0;
         for (char ch : ranks[fr]) {
             if (std::isdigit(static_cast<unsigned char>(ch)) != 0) { f += (ch - '0'); continue; }
-            if (f < 0 || f > 7) return false;
-            int r = 7 - fr;
-            int s = r * 8 + f;
+            if (f > 7 || piece_info(ch).code < 0) return false;
+            const int s = (7 - fr) * 8 + f;
             b.sq[s] = ch;
             if (ch == 'K') b.king[WHITE] = s;
             if (ch == 'k') b.king[BLACK] = s;
@@ -337,8 +254,12 @@ bool parse_fen(const std::string& fen_in, Board& b) {
         }
         if (f != 8) return false;
     }
-    if (b.king[WHITE] < 0 || b.king[BLACK] < 0) return false;
+    sync_bitboards(b);
+    // Any material, as long as each side has one king and no pawn stands on the first or last rank.
+    if ((b.pieces[WHITE][0] | b.pieces[BLACK][0]) & (bb::RANK_1_BB | bb::RANK_8_BB)) return false;
+    if (bb::popcount(b.pieces[WHITE][5]) != 1 || bb::popcount(b.pieces[BLACK][5]) != 1) return false;
 
+    if (parts[1] != "w" && parts[1] != "b") return false;
     b.stm = (parts[1] == "b") ? BLACK : WHITE;
     if (parts.size() > 2) {
         if (parts[2].find('K') != std::string::npos) b.castling |= CWK;
@@ -346,26 +267,32 @@ bool parse_fen(const std::string& fen_in, Board& b) {
         if (parts[2].find('k') != std::string::npos) b.castling |= CBK;
         if (parts[2].find('q') != std::string::npos) b.castling |= CBQ;
     }
-    b.ep = (parts.size() > 3 && parts[3] != "-") ? uci_to_sq(parts[3]) : -1;
-    b.halfmove = (parts.size() > 4) ? std::max(0, std::atoi(parts[4].c_str())) : 0;
-    b.fullmove = (parts.size() > 5) ? std::max(1, std::atoi(parts[5].c_str())) : 1;
+    // A castling right needs its king and rook on their home squares (standard chess only).
+    if (b.sq[4] != 'K' || b.sq[7] != 'R') b.castling &= ~CWK;
+    if (b.sq[4] != 'K' || b.sq[0] != 'R') b.castling &= ~CWQ;
+    if (b.sq[60] != 'k' || b.sq[63] != 'r') b.castling &= ~CBK;
+    if (b.sq[60] != 'k' || b.sq[56] != 'r') b.castling &= ~CBQ;
+    // An en-passant square needs the pawn that just made the double step in front of it, and empty squares behind.
+    b.ep = parts.size() > 3 ? uci_to_sq(parts[3]) : -1;
+    if (b.ep >= 0) {
+        const bool white_to_move = b.stm == WHITE;
+        const int pawn_sq = white_to_move ? b.ep - 8 : b.ep + 8;
+        const bool ok = rank_of(b.ep) == (white_to_move ? 5 : 2) && b.sq[b.ep] == '.'
+                        && b.sq[white_to_move ? b.ep + 8 : b.ep - 8] == '.' && b.sq[pawn_sq] == (white_to_move ? 'p' : 'P');
+        if (!ok) b.ep = -1;
+    }
+    b.halfmove = (parts.size() > 4) ? parse_int(parts[4], 0, 1000).value_or(0) : 0;  // past 100 it is a draw anyway
     b.hash = compute_full_hash(b);
-    sync_bitboards(b);
     return true;
 }
 
-int zobrist_piece_index(char p) {
-    return board_piece_code(p);
-}
-
 void hash_toggle_piece(std::uint64_t& h, char p, int sq) {
-    if (!onb(sq) || p == '.') return;
-    const int idx = zobrist_piece_index(p);
+    const int idx = piece_index(p);
     if (idx >= 0) h ^= ZOBRIST_PIECE[idx][sq];
 }
 
 void hash_toggle_castling(std::uint64_t& h, std::uint8_t castling) {
-    h ^= ZOBRIST_CASTLING_STATE[castling & 15];
+    h ^= ZOBRIST_CASTLING_STATE[castling];
 }
 
 void hash_toggle_ep(std::uint64_t& h, int ep_sq) {
@@ -387,83 +314,12 @@ std::uint64_t compute_full_hash(const Board& b) {
     return h;
 }
 
-bool attacked(const Board& b, int sq, int by) {
-    int f = file_of(sq), r = rank_of(sq);
-
-    if (by == WHITE) {
-        if (f > 0) { int s = sq - 9; if (onb(s) && b.sq[s] == 'P') return true; }
-        if (f < 7) { int s = sq - 7; if (onb(s) && b.sq[s] == 'P') return true; }
-    } else {
-        if (f > 0) { int s = sq + 7; if (onb(s) && b.sq[s] == 'p') return true; }
-        if (f < 7) { int s = sq + 9; if (onb(s) && b.sq[s] == 'p') return true; }
-    }
-
-    static const int ndf[8] = {1, 2, 2, 1, -1, -2, -2, -1};
-    static const int ndr[8] = {2, 1, -1, -2, -2, -1, 1, 2};
-    char n = (by == WHITE) ? 'N' : 'n';
-    for (int i = 0; i < 8; ++i) {
-        int nf = f + ndf[i], nr = r + ndr[i];
-        if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
-        if (b.sq[nr * 8 + nf] == n) return true;
-    }
-
-    char k = (by == WHITE) ? 'K' : 'k';
-    for (int df = -1; df <= 1; ++df) for (int dr = -1; dr <= 1; ++dr) {
-        if (!df && !dr) continue;
-        int nf = f + df, nr = r + dr;
-        if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
-        if (b.sq[nr * 8 + nf] == k) return true;
-    }
-
-    auto ray = [&](int df, int dr, std::string tg) {
-        int nf = f + df, nr = r + dr;
-        while (nf >= 0 && nf <= 7 && nr >= 0 && nr <= 7) {
-            char p = b.sq[nr * 8 + nf];
-            if (p != '.') return tg.find(p) != std::string::npos;
-            nf += df; nr += dr;
-        }
-        return false;
-    };
-
-    if (by == WHITE) {
-        if (ray(1,1,"BQ")||ray(1,-1,"BQ")||ray(-1,1,"BQ")||ray(-1,-1,"BQ")) return true;
-        if (ray(1,0,"RQ")||ray(-1,0,"RQ")||ray(0,1,"RQ")||ray(0,-1,"RQ")) return true;
-    } else {
-        if (ray(1,1,"bq")||ray(1,-1,"bq")||ray(-1,1,"bq")||ray(-1,-1,"bq")) return true;
-        if (ray(1,0,"rq")||ray(-1,0,"rq")||ray(0,1,"rq")||ray(0,-1,"rq")) return true;
-    }
-
-    return false;
-}
-
-// Forward declaration; the bitboard implementation is defined below alongside
-// the bitboard movegen. Hot path: called 2-3x per search node (legality test,
-// NMP gate, gives-check probe), so we delegate to the magic-bitboard attacker
-// query instead of the slow raycast attacked() function.
+// Defined with the bitboard move generator in movegen.inc.
 bool is_square_attacked_bb(const Board& b, int sq, int by_color);
-__forceinline
-bool incheck(const Board& b, int c) {
+[[gnu::always_inline]] inline bool incheck(const Board& b, int c) {
     return is_square_attacked_bb(b, b.king[c], c ^ 1);
 }
 
-// SEE helpers: find the smallest attacker of `to` for side `side` on board
-// `b`. Returns piece value (P=100/N=320/B=330/R=500/Q=900/K=10000) and
-// writes source square to `out_from`. Returns 0 if no attacker.
-inline int see_piece_value(char p) {
-    return piece_info(p).see;
-    switch (lower_piece_ascii(p)) {
-        case 'p': return 100;
-        case 'n': return 320;
-        case 'b': return 330;
-        case 'r': return 500;
-        case 'q': return 900;
-        case 'k': return 10000;
-        default:  return 0;
-    }
-}
-
-// Helpers for incremental bitboard updates. Each call flips one bit in the
-// piece bitboard, color occupancy, and total occupancy.
 inline void bb_remove(Board& b, int color, int kind, int sq) {
     const bb::Bitboard mask = bb::sq_bb(sq);
     b.pieces[color][kind] &= ~mask;
@@ -477,72 +333,51 @@ inline void bb_add(Board& b, int color, int kind, int sq) {
     b.occ                 |= mask;
 }
 
-void makemove(Board& b, const Move& m, Undo& u) {
-    u.m = m; u.castling = b.castling; u.ep = b.ep; u.halfmove = b.halfmove; u.fullmove = b.fullmove; u.kw = b.king[WHITE]; u.kb = b.king[BLACK]; u.hash = b.hash;
-    u.moved = b.sq[m.from];
-    u.captured = m.ep ? b.sq[(b.stm == WHITE) ? (m.to - 8) : (m.to + 8)] : b.sq[m.to];
-    {
-        int code_color = 0;
-        int code_kind = 0;
-        if (piece_to_bb_kind(u.moved, code_color, code_kind))
-            u.moved_code = static_cast<std::uint8_t>(code_color * 6 + code_kind);
-        else
-            u.moved_code = 255;
-        if (piece_to_bb_kind(u.captured, code_color, code_kind))
-            u.captured_code = static_cast<std::uint8_t>(code_color * 6 + code_kind);
-        else
-            u.captured_code = 255;
+// Rook squares of a castling move, from the king's target square (g1, c1, g8, c8).
+inline bool castle_rook_squares(int king_to, int& rook_from, int& rook_to) {
+    switch (king_to) {
+        case 6:  rook_from = 7;  rook_to = 5;  return true;
+        case 2:  rook_from = 0;  rook_to = 3;  return true;
+        case 62: rook_from = 63; rook_to = 61; return true;
+        case 58: rook_from = 56; rook_to = 59; return true;
+        default: return false;
     }
+}
 
-    int us = b.stm;
+void makemove(Board& b, const Move& m, Undo& u) {
+    const int us = b.stm;
+    const int cap_sq = m.ep ? ((us == WHITE) ? (m.to - 8) : (m.to + 8)) : m.to;
+    u.m = m; u.castling = b.castling; u.ep = b.ep; u.halfmove = b.halfmove; u.kw = b.king[WHITE]; u.kb = b.king[BLACK]; u.hash = b.hash;
+    u.moved = b.sq[m.from];
+    u.captured = b.sq[cap_sq];
+    u.moved_code = static_cast<std::uint8_t>(piece_info(u.moved).code);
+    u.captured_code = static_cast<std::uint8_t>(piece_info(u.captured).code);
+
     std::uint64_t h = b.hash;
     hash_toggle_stm(h);
     hash_toggle_ep(h, b.ep);
     hash_toggle_castling(h, b.castling);
 
     hash_toggle_piece(h, u.moved, m.from);
-    if (u.captured != '.') {
-        const int cap_sq = m.ep ? ((us == WHITE) ? (m.to - 8) : (m.to + 8)) : m.to;
-        hash_toggle_piece(h, u.captured, cap_sq);
-    }
+    hash_toggle_piece(h, u.captured, cap_sq);  // nothing for '.'
 
     b.ep = -1;
     b.sq[m.from] = '.';
-    if (m.ep) b.sq[(us == WHITE) ? (m.to - 8) : (m.to + 8)] = '.';
+    if (m.ep) b.sq[cap_sq] = '.';
 
-    char put = u.moved;
-    if (m.promo) put = (us == WHITE) ? PROMO_UPPER(m.promo) : PROMO_LOWER(m.promo);
+    const char put = m.promo ? ((us == WHITE) ? piece_info(m.promo).upper : piece_info(m.promo).lower) : u.moved;
     b.sq[m.to] = put;
     hash_toggle_piece(h, put, m.to);
 
-    if (m.castle) {
-        if (m.to == 6) {
-            const char rook = b.sq[7];
-            hash_toggle_piece(h, rook, 7);
-            b.sq[5] = rook; b.sq[7] = '.';
-            hash_toggle_piece(h, rook, 5);
-        }
-        else if (m.to == 2) {
-            const char rook = b.sq[0];
-            hash_toggle_piece(h, rook, 0);
-            b.sq[3] = rook; b.sq[0] = '.';
-            hash_toggle_piece(h, rook, 3);
-        }
-        else if (m.to == 62) {
-            const char rook = b.sq[63];
-            hash_toggle_piece(h, rook, 63);
-            b.sq[61] = rook; b.sq[63] = '.';
-            hash_toggle_piece(h, rook, 61);
-        }
-        else if (m.to == 58) {
-            const char rook = b.sq[56];
-            hash_toggle_piece(h, rook, 56);
-            b.sq[59] = rook; b.sq[56] = '.';
-            hash_toggle_piece(h, rook, 59);
-        }
+    int rook_from = -1, rook_to = -1;
+    if (m.castle && castle_rook_squares(m.to, rook_from, rook_to)) {
+        const char rook = b.sq[rook_from];
+        hash_toggle_piece(h, rook, rook_from);
+        b.sq[rook_to] = rook; b.sq[rook_from] = '.';
+        hash_toggle_piece(h, rook, rook_to);
     }
 
-    if (lower_piece_ascii(u.moved) == 'k') b.king[us] = m.to;
+    if (piece_info(u.moved).lower == 'k') b.king[us] = m.to;
     if (m.dbl) b.ep = (us == WHITE) ? (m.from + 8) : (m.from - 8);
 
     if (u.moved == 'K') b.castling &= static_cast<std::uint8_t>(~(CWK | CWQ));
@@ -555,144 +390,46 @@ void makemove(Board& b, const Move& m, Undo& u) {
         if (u.captured == 'r') { if (m.to == 56) b.castling &= static_cast<std::uint8_t>(~CBQ); if (m.to == 63) b.castling &= static_cast<std::uint8_t>(~CBK); }
     }
 
-    b.halfmove = (lower_piece_ascii(u.moved) == 'p' || u.captured != '.') ? 0 : (b.halfmove + 1);
-    if (us == BLACK) b.fullmove += 1;
+    b.halfmove = (piece_info(u.moved).lower == 'p' || u.captured != '.') ? 0 : (b.halfmove + 1);
     b.stm ^= 1;
     hash_toggle_castling(h, b.castling);
     hash_toggle_ep(h, b.ep);
     b.hash = h;
 
-    // Incremental bitboard update — replaces brute-force sync_bitboards.
-    // Reads the now-updated mailbox sq[] to determine final piece kinds (handles promotion).
-    {
-        const int mover_color = us;  // captured value: us was b.stm at start of move
-        int mover_kind, _c;
-        // u.moved tells us the original mover; the destination piece kind is whatever
-        // is on m.to NOW (after promotion/no-promotion). For captures, the captured
-        // piece had its square zeroed in sq[] but we still know its kind from u.captured.
-        const bool have_mover = u.moved_code != 255;
-        if (have_mover) {
-            _c = u.moved_code / 6;
-            mover_kind = u.moved_code % 6;
-        }
-        if (have_mover) {
-            // Remove mover from FROM (always — even castling/promo/etc.).
-            bb_remove(b, mover_color, mover_kind, m.from);
-
-            // Remove captured piece (if any). For en passant, captured square != m.to.
-            if (u.captured != '.') {
-                int cap_color, cap_kind;
-                const bool have_capture = u.captured_code != 255;
-                if (have_capture) {
-                    cap_color = u.captured_code / 6;
-                    cap_kind = u.captured_code % 6;
-                    int cap_sq = m.to;
-                    if (m.ep) cap_sq = (mover_color == WHITE) ? (m.to - 8) : (m.to + 8);
-                    bb_remove(b, cap_color, cap_kind, cap_sq);
-                }
-            }
-
-            // Add destination piece (mover, or promoted piece) at TO.
-            int dest_kind = mover_kind;
-            if (m.promo) {
-                const char puc = PROMO_UPPER(m.promo);
-                switch (puc) {
-                    case 'Q': dest_kind = 4; break;
-                    case 'R': dest_kind = 3; break;
-                    case 'B': dest_kind = 2; break;
-                    case 'N': dest_kind = 1; break;
-                    default:  break;
-                }
-            }
-            bb_add(b, mover_color, dest_kind, m.to);
-
-            // Castling: also relocate the rook. (King move was handled above.)
-            if (m.castle) {
-                int rfrom = -1, rto = -1;
-                if      (m.to == 6)  { rfrom = 7;  rto = 5;  } // white O-O
-                else if (m.to == 2)  { rfrom = 0;  rto = 3;  } // white O-O-O
-                else if (m.to == 62) { rfrom = 63; rto = 61; } // black O-O
-                else if (m.to == 58) { rfrom = 56; rto = 59; } // black O-O-O
-                if (rfrom >= 0) {
-                    bb_remove(b, mover_color, 3 /*rook*/, rfrom);
-                    bb_add   (b, mover_color, 3 /*rook*/, rto);
-                }
-            }
-        }
+    // Incremental bitboard update from the piece codes cached in u.
+    const int mover_kind = u.moved_code % 6;
+    bb_remove(b, us, mover_kind, m.from);
+    if (u.captured_code != 255) bb_remove(b, u.captured_code / 6, u.captured_code % 6, cap_sq);
+    bb_add(b, us, m.promo ? piece_info(m.promo).kind : mover_kind, m.to);
+    if (rook_from >= 0) {
+        bb_remove(b, us, 3, rook_from);
+        bb_add(b, us, 3, rook_to);
     }
 }
 
 void unmakemove(Board& b, const Undo& u) {
     const Move& m = u.m;
     b.stm ^= 1;
-#define UNMAKE_STM b.stm
-    b.castling = u.castling; b.ep = u.ep; b.halfmove = u.halfmove; b.fullmove = u.fullmove; b.king[WHITE] = u.kw; b.king[BLACK] = u.kb;
+    const int us = b.stm;
+    const int cap_sq = m.ep ? ((us == WHITE) ? (m.to - 8) : (m.to + 8)) : m.to;
+    b.castling = u.castling; b.ep = u.ep; b.halfmove = u.halfmove; b.king[WHITE] = u.kw; b.king[BLACK] = u.kb;
 
-    if (m.castle) {
-        if (m.to == 6) { b.sq[7] = b.sq[5]; b.sq[5] = '.'; }
-        else if (m.to == 2) { b.sq[0] = b.sq[3]; b.sq[3] = '.'; }
-        else if (m.to == 62) { b.sq[63] = b.sq[61]; b.sq[61] = '.'; }
-        else if (m.to == 58) { b.sq[56] = b.sq[59]; b.sq[59] = '.'; }
+    int rook_from = -1, rook_to = -1;
+    if (m.castle && castle_rook_squares(m.to, rook_from, rook_to)) {
+        b.sq[rook_from] = b.sq[rook_to];
+        b.sq[rook_to] = '.';
     }
-
     b.sq[m.from] = u.moved;
-    if (m.ep) {
-        b.sq[m.to] = '.';
-        b.sq[(UNMAKE_STM == WHITE) ? (m.to - 8) : (m.to + 8)] = u.captured;
-    } else {
-        b.sq[m.to] = u.captured;
-    }
+    b.sq[m.to] = '.';
+    b.sq[cap_sq] = u.captured;
     b.hash = u.hash;
 
-    // Restore bitboards from snapshot — O(1) instead of brute-force rebuild.
-    const int mover_color = UNMAKE_STM;
-    int ignored_color = 0;
-    int mover_kind = 0;
-    const bool have_mover = u.moved_code != 255;
-    if (have_mover) {
-        ignored_color = u.moved_code / 6;
-        mover_kind = u.moved_code % 6;
-        int destination_kind = mover_kind;
-        if (m.promo) {
-            switch (PROMO_UPPER(m.promo)) {
-                case 'Q': destination_kind = 4; break;
-                case 'R': destination_kind = 3; break;
-                case 'B': destination_kind = 2; break;
-                case 'N': destination_kind = 1; break;
-                default: break;
-            }
-        }
-        bb_remove(b, mover_color, destination_kind, m.to);
-        bb_add(b, mover_color, mover_kind, m.from);
-        if (u.captured != '.') {
-            int captured_color = 0;
-            int captured_kind = 0;
-            const bool have_capture = u.captured_code != 255;
-            if (have_capture) {
-                captured_color = u.captured_code / 6;
-                captured_kind = u.captured_code % 6;
-                const int captured_square = m.ep
-                    ? (mover_color == WHITE ? m.to - 8 : m.to + 8)
-                    : m.to;
-                bb_add(b, captured_color, captured_kind, captured_square);
-            }
-        }
-        if (m.castle) {
-            int rook_from = -1;
-            int rook_to = -1;
-            if      (m.to == 6)  { rook_from = 7;  rook_to = 5;  }
-            else if (m.to == 2)  { rook_from = 0;  rook_to = 3;  }
-            else if (m.to == 62) { rook_from = 63; rook_to = 61; }
-            else if (m.to == 58) { rook_from = 56; rook_to = 59; }
-            if (rook_from >= 0) {
-                bb_remove(b, mover_color, 3, rook_to);
-                bb_add(b, mover_color, 3, rook_from);
-            }
-        }
+    const int mover_kind = u.moved_code % 6;
+    bb_remove(b, us, m.promo ? piece_info(m.promo).kind : mover_kind, m.to);
+    bb_add(b, us, mover_kind, m.from);
+    if (u.captured_code != 255) bb_add(b, u.captured_code / 6, u.captured_code % 6, cap_sq);
+    if (rook_from >= 0) {
+        bb_remove(b, us, 3, rook_to);
+        bb_add(b, us, 3, rook_from);
     }
 }
-#undef UNMAKE_STM
-
-// Forward-decl: bitboard movegen defined below; the wrapper at the end of this
-// file's mailbox version delegates to it so all search callers go through the
-// bitboard path.

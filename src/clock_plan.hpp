@@ -11,15 +11,16 @@
 
 // clock_plan.hpp - AndyBot time management.
 //
-// Two pure functions, no engine state:
+// Three pure functions, no engine state:
 //   plan_move()          how long one move may take: a target (when to stop starting new iterations, before scaling)
 //                        and a hard limit (when to abort), from the clock the GUI sends;
 //   iteration_factors()  after every finished iteration, three factors that scale the target: how settled the best
 //                        move is, how much the score has been falling, and how concentrated the search is on the
-//                        best move.
+//                        best move;
+//   next_iteration_deadline_ms()  the scaled target: up to when a new iteration may start.
 // The model (projected clock over a horizon, three-factor scaling) and its constants are ported from Berserk 13's
-// time management (Jay Honnold, GPL-3); the low-clock cap is AndyBot's. See README credits. Kept free of engine
-// headers so tools can test it directly.
+// time management (Jay Honnold, GPL-3); the TM_* weights have since been re-tuned, and the low-clock cap is
+// AndyBot's. See README credits.
 #pragma once
 
 #include <algorithm>
@@ -84,11 +85,10 @@ inline Plan plan_move(const Clock& c, double sudden_death_share) {
 // ---------------------------------------------------------------------------------------------------------------
 struct Signals {
     int settled_iterations = 0;          // consecutive iterations that kept the same best move (0..10)
-    int score = 0;                       // this iteration's score
-    int score_three_back = 0;            // the score three iterations ago
+    int score = 0;
+    int score_three_back = 0;
     std::optional<int> last_move_score;  // the final score of our previous move's search, if any
     double best_move_node_share = 0;     // share of this search's nodes spent under the best move (0..1)
-    bool winning_mate = false;           // the score is a mate for us
 };
 
 struct Factors {
@@ -112,11 +112,10 @@ inline Factors iteration_factors(const Signals& s, double settled_base, double f
 
     // Focus: the more of the tree went to moves other than the best one, the longer we keep looking.
     f.focus = std::max(0.5630, (1.0 - s.best_move_node_share) * focus_slope + 0.4499);
-    if (s.winning_mate) f.focus = 0.5;
     return f;
 }
 
-// Milliseconds after the search start up to which a new iteration may begin.
+// Milliseconds after the clock started (the search start, or ponderhit) up to which a new iteration may begin.
 inline long long next_iteration_deadline_ms(double target_ms, const Factors& f) {
     return static_cast<long long>(target_ms * f.settled * f.swing * f.focus);
 }

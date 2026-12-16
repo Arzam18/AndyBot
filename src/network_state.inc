@@ -11,12 +11,9 @@
 
     struct EvalAccumulator {
         bool valid = false;
-        int phase = -1;
         int white_king_sq = -1;
         int black_king_sq = -1;
-        // HalfKAv2_hm bucket per perspective, computed when king_sq is
-        // set in refresh. Used by apply_piece_delta to keep deltas O(1) on
-        // non-king moves without recomputing the bucket each call.
+        // King bucket per perspective, cached with the king squares so incremental updates need not recompute it.
         int white_bucket = -1;
         int black_bucket = -1;
         alignas(64) AccumulatorArray us_white{};
@@ -28,15 +25,11 @@
         bool null_move = false;
         bool king_move = false;  // build through the king cache when first needed
         int parent_acc_idx = 0;
-        Move move{};
-        Undo undo{};
+        Undo undo{};  // the move made, and what it changed
     };
 
-    // Tier-1 refresh cache. One entry per (perspective, phase, king_sq).
-    // Each entry stores the piece array used to build us/them, plus the
-    // resulting embedding vectors. On refresh, diff stored pieces against
-    // the current board and apply only the deltas — replaces the 30+ row
-    // scratch sum done by rebuild_acc_from_board.
+    // King refresh cache, one entry per (perspective, king square): the board an accumulator was last built for,
+    // so a refresh applies only the pieces that differ instead of summing every feature row.
     struct KingCacheEntry {
         bool valid = false;
         std::array<char, 64> pieces{};

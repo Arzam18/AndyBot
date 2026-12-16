@@ -7,15 +7,13 @@
 // (the LICENSE file) for details. Credits to the engines AndyBot builds on are in README.md.
 
 struct SearchConfig {
-    int move_overhead_ms = ANDYBOT_DEFAULT_MOVE_OVERHEAD_MS;
+    int move_overhead_ms = DEFAULT_MOVE_OVERHEAD_MS;
 };
 
 struct PositionState {
     std::string fen = "startpos";
     std::vector<std::string> moves;
 };
-
-
 
 struct SearchResult {
     std::string bestmove = "0000";
@@ -28,8 +26,6 @@ struct SearchResult {
     int depth = 0;
 };
 
-// weights are stored as IEEE-754 binary16 (uint16_t), biases as fp32.
-// At each use site we load uint16_t and convert to fp32 via cvtph_ps.
 template <typename T, std::size_t Alignment>
 struct AlignedAllocator {
     using value_type = T;
@@ -37,10 +33,10 @@ struct AlignedAllocator {
     template <typename U>
     constexpr AlignedAllocator(const AlignedAllocator<U, Alignment>&) noexcept {}
     [[nodiscard]] T* allocate(std::size_t count) {
-        return static_cast<T*>(::operator new(count * sizeof(T), std::align_val_t(Alignment)));
+        return static_cast<T*>(allocate_table(count * sizeof(T), Alignment));
     }
-    void deallocate(T* pointer, std::size_t) noexcept {
-        ::operator delete(pointer, std::align_val_t(Alignment));
+    void deallocate(T* pointer, std::size_t count) noexcept {
+        free_table(pointer, count * sizeof(T), Alignment);
     }
     template <typename U> struct rebind { using other = AlignedAllocator<U, Alignment>; };
 };
@@ -52,14 +48,13 @@ constexpr bool operator!=(const AlignedAllocator<T, Alignment>&,
                           const AlignedAllocator<U, Alignment>&) noexcept { return false; }
 
 template <typename T> using Q8Vector = std::vector<T, AlignedAllocator<T, 64>>;
-template <typename T> using EvalVector = std::vector<T>;
 
 // One output head: everything after the shared accumulator. The network has eight, selected by piece count.
 struct OutputHead {
     Q8Vector<std::int8_t> l1_weights;            // [256 groups][32][4]
     std::array<float, L1_OUT> l1_scale{};
-    std::vector<float> l1_bias;                          // [L1_OUT], first 32 used
-    EvalVector<float> l2_weights_t;                     // [64][32]
+    std::vector<float> l1_bias;                          // [L1_OUT]
+    std::vector<float> l2_weights_t;                    // [64][32]
     std::array<float, 32> l2_bias{};
     std::array<float, 128> out_weights{};
     float out_bias = 0.0f;
@@ -67,84 +62,59 @@ struct OutputHead {
 
 struct NetworkWeights {
     std::array<OutputHead, 8> output_heads;
-    std::vector<std::uint16_t> fc_us;        // [N_FEATURES][EMB_DIM] fp16, as stored in the file
     // Integer deployment copy of the HalfKAv2_hm feature table. Each output channel has its own
     // symmetric scale; accumulators store sums of the signed bytes in int16.
     Q8Vector<std::int8_t>       fc_us_q8;
-    Q8Vector<std::int8_t>       fc_them_q8;
-    std::array<float, EMB_DIM>  fc_us_q8_scale{};
-    std::array<float, EMB_DIM>  fc_them_q8_scale{};
-    std::array<std::int16_t, EMB_DIM> fc_us_clip_max{};
-    std::array<std::int16_t, EMB_DIM> fc_them_clip_max{};
-    // When every channel shares one clip value and one multiplier (all from-scratch nets do), the pairwise
-    // product fits int16 and can be computed 32 lanes at a time.
-    bool pair_uniform = false;
+    // Pairwise activation: every channel is clipped to [0, pair_clip] and the product of the two halves is
+    // mapped to [0,127] by the Q15 multiplier pair_mult. One value of each is shared by all channels.
     std::int16_t pair_clip = 0;
     std::int16_t pair_mult = 0;
-    // Q15 multipliers map a product of two clipped integer accumulators
-    // directly into the existing [0,127] pairwise activation contract.
-    std::array<std::int32_t, PAIRWISE_HALF> fc_us_pair_q15{};
-    std::array<std::int32_t, PAIRWISE_HALF> fc_them_pair_q15{};
 };
 
-inline const Q8Vector<std::int8_t>& us_embedding_q8(const NetworkWeights& w) {
-    return w.fc_us_q8;
-}
 
-// fp16 -> fp32 scalar conversion. Used only for tail elements / fallback.
-// Uses a 256-bit-wide single-lane intrinsic.
 inline float fp16_to_fp32(std::uint16_t h) {
-    // Pack a single half into the low lane of __m128i, convert one float out.
     const __m128i v = _mm_cvtsi32_si128(static_cast<int>(h));
     const __m128 f  = _mm_cvtph_ps(v);
     return _mm_cvtss_f32(f);
 }
 
 
-// Exact int16 pairwise is possible when all channels share one clip and one multiplier, the clipped product
-// fits int16 and (p * mult + 2^14) >> 15 is what _mm512_mulhrs_epi16 computes.
-inline void set_pair_uniform(NetworkWeights& out) {
-    const int c = out.fc_us_clip_max[0];
-    const std::int32_t m = out.fc_us_pair_q15[0];
-    bool ok = c > 0 && c * c <= 32767 && m > 0 && m <= 32767;
-    for (std::size_t j = 0; ok && j < EMB_DIM; ++j) ok = out.fc_us_clip_max[j] == c;
-    for (std::size_t j = 0; ok && j < PAIRWISE_HALF; ++j) ok = out.fc_us_pair_q15[j] == m;
-    out.pair_uniform = ok;
-    out.pair_clip = static_cast<std::int16_t>(c);
-    out.pair_mult = static_cast<std::int16_t>(m);
-}
-
 // The file stores the trained per-channel scales of the feature table. They are not derivable from the fp16
-// values: recomputing max(abs(weight)) / 127 here would change the network.
-inline void quantize_feature_table(
-    NetworkWeights& out, const std::vector<float>& saved_scales) {
-    if (saved_scales.size() != EMB_DIM) return;
+// values: recomputing max(abs(weight)) / 127 here would change the network. The int16 pairwise kernel needs one
+// clip and one multiplier for all channels, a clipped product that fits int16, and a multiplier for which
+// (p * mult + 2^14) >> 15 is what mulhrs_epi16 computes; a network without that shape is rejected.
+inline bool quantize_feature_table(
+    NetworkWeights& out, const std::vector<std::uint16_t>& table, const std::vector<float>& saved_scales) {
+    std::array<float, EMB_DIM> scale{};
     for (std::size_t j = 0; j < EMB_DIM; ++j)
-        out.fc_us_q8_scale[j] = std::max(saved_scales[j], 1.0e-12f);
+        scale[j] = std::max(saved_scales[j], 1.0e-12f);
     constexpr float q15 = 32768.0f;
-    out.fc_us_q8.resize(out.fc_us.size());
+    out.fc_us_q8.resize(table.size());
     for (std::size_t i = 0; i < N_FEATURES; ++i) {
         const std::size_t base = i * EMB_DIM;
         for (std::size_t j = 0; j < EMB_DIM; ++j) {
             const int q = static_cast<int>(std::nearbyint(
-                fp16_to_fp32(out.fc_us[base + j]) / out.fc_us_q8_scale[j]));
+                fp16_to_fp32(table[base + j]) / scale[j]));
             out.fc_us_q8[base + j] = static_cast<std::int8_t>(
                 std::clamp(q, -127, 127));
         }
     }
+    const auto clip = [&](std::size_t j) {
+        return std::clamp(static_cast<int>(std::nearbyint(1.0f / scale[j])), 0, 32767);
+    };
+    const auto mult = [&](std::size_t j) {
+        return static_cast<std::int32_t>(std::nearbyint(scale[j] * scale[j + PAIRWISE_HALF] * 127.0f * q15));
+    };
+    const int c = clip(0);
+    const std::int32_t m = mult(0);
+    if (c <= 0 || c * c > 32767 || m <= 0 || m > 32767) return false;
     for (std::size_t j = 0; j < EMB_DIM; ++j)
-        out.fc_us_clip_max[j] = static_cast<std::int16_t>(std::clamp(
-            static_cast<int>(std::nearbyint(1.0f / out.fc_us_q8_scale[j])),
-            0, 32767));
+        if (clip(j) != c) return false;
     for (std::size_t j = 0; j < PAIRWISE_HALF; ++j)
-        out.fc_us_pair_q15[j] = static_cast<std::int32_t>(std::nearbyint(
-            out.fc_us_q8_scale[j] * out.fc_us_q8_scale[j + PAIRWISE_HALF]
-            * 127.0f * q15));
-    out.fc_them_q8 = out.fc_us_q8;
-    out.fc_them_q8_scale = out.fc_us_q8_scale;
-    out.fc_them_clip_max = out.fc_us_clip_max;
-    out.fc_them_pair_q15 = out.fc_us_pair_q15;
-    set_pair_uniform(out);
+        if (mult(j) != m) return false;
+    out.pair_clip = static_cast<std::int16_t>(c);
+    out.pair_mult = static_cast<std::int16_t>(m);
+    return true;
 }
 
 
@@ -158,29 +128,19 @@ std::vector<std::string> split_ws(const std::string& line) {
     return out;
 }
 
-std::string trim(const std::string& s) {
-    std::size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])) != 0) {
-        ++b;
-    }
-    std::size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0) {
-        --e;
-    }
-    return s.substr(b, e - b);
-}
-
-static inline char lower_piece_ascii(char p) noexcept {
-    return (p >= 'A' && p <= 'Z') ? static_cast<char>(p | 0x20) : p;
+// A number from the GUI or a FEN, clamped to lo..hi (a value out of int range must not wrap round); nothing if the
+// text does not start with one.
+std::optional<int> parse_int(const std::string& s, int lo, int hi) {
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (end == s.c_str()) return std::nullopt;
+    return static_cast<int>(std::clamp<long long>(v, lo, hi));
 }
 
 // Everything the hot paths derive from a mailbox piece char, indexed by the raw byte (no branches, no bounds check).
 struct PieceInfo {
     std::int8_t code = -1, color = -1, kind = -1;   // code = color * 6 + kind
-    std::uint8_t minor_major = 0;
     char upper = 0, lower = 0;
-    std::int16_t pval = 0;                          // ordering value: P..Q 100/320/330/500/900, K and empty 0
-    std::int16_t see = 0;                           // SEE value: as pval, K 10000
 };
 inline const std::array<PieceInfo, 256> PIECE_INFO = [] {
     std::array<PieceInfo, 256> t{};
@@ -189,31 +149,24 @@ inline const std::array<PieceInfo, 256> PIECE_INFO = [] {
         t[c].lower = static_cast<char>(c >= 'A' && c <= 'Z' ? c | 0x20 : c);
     }
     const char* letters = "pnbrqk";
-    const int values[6] = {100, 320, 330, 500, 900, 0};
-    const int see_values[6] = {100, 320, 330, 500, 900, 10000};
     for (int k = 0; k < 6; ++k) {
         for (int color = 0; color < 2; ++color) {
             const unsigned char ch = static_cast<unsigned char>(color == 0 ? letters[k] - 32 : letters[k]);
             t[ch].code = static_cast<std::int8_t>(color * 6 + k);
             t[ch].color = static_cast<std::int8_t>(color);
             t[ch].kind = static_cast<std::int8_t>(k);
-            t[ch].minor_major = (k >= 1 && k <= 4) ? 1 : 0;
-            t[ch].pval = static_cast<std::int16_t>(values[k]);
-            t[ch].see = static_cast<std::int16_t>(see_values[k]);
         }
     }
     return t;
 }();
 inline const PieceInfo& piece_info(char c) { return PIECE_INFO[static_cast<unsigned char>(c)]; }
 
-// White pieces are upper-case letters. The ASCII test equals std::isupper in the "C" locale
-// (the engine never changes locale) but skips the CRT's locale checks on every call.
-#define ANDYBOT_PIECE_IS_UPPER(c) ((c) >= 'A' && (c) <= 'Z')
-
-// HalfKAv2_hm feature extraction.
+// HalfKAv2_hm feature extraction, 12-plane variant.
 //
-// Matches SF nnue-pytorch DLL's HalfKAv2_hm exactly (NUM_PT=12, MIRROR FOLDED).
-// Encoding (per SF tmp_nnue_ref/data_loader__cpp__training_data_loader.cpp):
+// The king buckets and the mirroring (the king always on files e-h) are those of HalfKAv2_hm in Stockfish's
+// nnue-pytorch, but the two kings keep separate piece planes: 12 planes and 24576 inputs, where nnue-pytorch merges
+// the kings into one plane (11 planes, 22528 inputs).
+// Encoding (nnue-pytorch's training_data_loader.cpp, without the king merge):
 //   p_idx     = piece_type * 2 + (piece_color != perspective_color)  // 0..11
 //   o_sq      = orient_flip(perspective_color, sq, ksq)
 //   o_ksq     = orient_flip(perspective_color, ksq, ksq)
@@ -243,26 +196,13 @@ constexpr int HALFKA_KING_BUCKETS[64] = {
 };
 
 static inline int orient_flip_sq(int color /* 0=W, 1=B */, int sq, int ksq) {
-    const bool h = (ksq & 7) < 4;       // ksq file < e
+    const bool h = (ksq & 7) < 4;
     int s = sq;
-    if (color == 1) s ^= 56;            // flip rank for Black perspective
-    if (h)          s ^=  7;            // flip file when king on a-d side
+    if (color == 1) s ^= 56;
+    if (h)          s ^=  7;
     return s;
 }
 
-// piece_type_code: P=0, N=1, B=2, R=3, Q=4, K=5. Returns -1 for unknown.
-static inline int halfka_piece_type(char ch) {
-    return piece_info(ch).kind;
-    switch (lower_piece_ascii(ch)) {
-        case 'p': return 0;
-        case 'n': return 1;
-        case 'b': return 2;
-        case 'r': return 3;
-        case 'q': return 4;
-        case 'k': return 5;
-        default:  return -1;
-    }
-}
 
 // File layout ("AB21"): header, feature table (fp16) and its channel scales, then eight output heads, each
 // 1024 -> 32 (int8 after loading), 64 -> 32 and 128 -> 1.
@@ -302,10 +242,12 @@ bool load_model_stream(std::istream& f, NetworkWeights& out) {
         f.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(count * sizeof(float)));
         return static_cast<bool>(f);
     };
+    // The fp16 feature table is only needed until it is quantised.
+    std::vector<std::uint16_t> table;
     std::vector<float> shared_scales;
-    if (!read_fp16(out.fc_us, static_cast<std::size_t>(N_FEATURES) * EMB_DIM) || !read_f32(shared_scales, EMB_DIM))
+    if (!read_fp16(table, static_cast<std::size_t>(N_FEATURES) * EMB_DIM) || !read_f32(shared_scales, EMB_DIM))
         return false;
-    quantize_feature_table(out, shared_scales);
+    if (!quantize_feature_table(out, table, shared_scales)) return false;
 
     // Per head: int8 first layer per output (rows grouped by four inputs), fp32 tail from fp16.
     for (std::size_t b = 0; b < 8; ++b) {
@@ -314,9 +256,8 @@ bool load_model_stream(std::istream& f, NetworkWeights& out) {
         if (!read_fp16(m1w, 32u * EMB_DIM) || !read_f32(m1b, 32u) || !read_fp16(m2w, 32u * 64u) || !read_f32(m2b, 32u) ||
             !read_fp16(ow, 128u) || !read_f32(ob, 1u)) return false;
         OutputHead& head = out.output_heads[b];
-        head.l1_weights.assign(1024u * 32u, 0);
-        head.l1_scale.fill(1.0f);
-        head.l1_bias.assign(L1_OUT, 0.0f);
+        head.l1_weights.resize(L1_IN * L1_OUT);  // every entry is written below
+        head.l1_bias.resize(L1_OUT);
         for (std::size_t o = 0; o < 32; ++o) {
             float max_abs = 0.0f;
             for (std::size_t j = 0; j < EMB_DIM; ++j)
@@ -338,14 +279,7 @@ bool load_model_stream(std::istream& f, NetworkWeights& out) {
             head.out_weights[i] = fp16_to_fp32(ow[i]);
         head.out_bias = ob[0];
     }
-    out.fc_them_q8.clear();
-    out.fc_them_q8.shrink_to_fit();
     return true;
-}
-
-bool load_model_file(const std::filesystem::path& path, NetworkWeights& out) {
-    std::ifstream f(path, std::ios::binary);
-    return f && load_model_stream(f, out);
 }
 
 class ReadOnlyMemoryBuffer final : public std::streambuf {
@@ -358,13 +292,10 @@ public:
 
 // The network linked into the executable (see main.cpp).
 bool load_embedded_model(NetworkWeights& out) {
-    ReadOnlyMemoryBuffer buffer(andybot_net_begin, static_cast<std::size_t>(andybot_net_end - andybot_net_begin));
+    ReadOnlyMemoryBuffer buffer(andybot_net_begin, reinterpret_cast<std::uintptr_t>(andybot_net_end) - reinterpret_cast<std::uintptr_t>(andybot_net_begin));
     std::istream stream(&buffer);
     return load_model_stream(stream, out);
 }
 
-// Grouped U8/S8 projection. The mathematical layer remains 1024->48.
-// Layout is [input_group_4][output][four weights], allowing output-parallel
-// accumulation and skipping groups whose four quantized activations are zero.
 #include "network_projection.inc"
-
+

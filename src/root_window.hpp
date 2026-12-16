@@ -9,16 +9,18 @@
 // Portions of this file are derived from Berserk 13, Copyright (C) 2024 Jay Honnold, licensed under the GNU
 // General Public License version 3 or later; ported to C++ and modified for AndyBot in November 2026.
 
-// root_window.hpp - aspiration window for the root loop of the second search.
+// root_window.hpp - aspiration window for the root loop of the search.
 //
 // Each iteration searches the root inside [lo, hi] around an expected score. A result outside the window is a miss;
 // the window then moves towards the result and grows, and the root is searched again.
 //   - no window for the first iterations or without an expected score;
+//   - the starting half-width grows with the size of the expected score;
 //   - near mate-scale scores a side is opened completely (mate hunt);
 //   - a low miss pulls the top edge halfway down and retries at the full iteration depth;
 //   - a high miss raises the top edge and retries one ply shallower (unless the score is a win);
 //   - after every miss the half-width grows by 81/64.
-// Ported from Berserk 13's aspiration loop (Jay Honnold, GPL-3), constants included; see README credits.
+// Ported from Berserk 13's aspiration loop (Jay Honnold, GPL-3), constants included (the width divisor,
+// AS_DIV, since re-tuned); see README credits.
 #pragma once
 
 #include <algorithm>
@@ -29,6 +31,7 @@ namespace andybot::root_window {
 inline constexpr int kFirstWindowDepth = 5;  // iterations below this depth use the full window
 inline constexpr int kStartHalfWidth = 9;
 inline constexpr int kMateHuntEdge = 2000;   // an edge beyond +-this opens that side fully
+inline constexpr int kWidthScoreCap = 2000;  // expected scores beyond +-this widen the window no further
 
 struct Window {
     int lo = 0, hi = 0;   // alpha and beta of the next root search
@@ -36,11 +39,13 @@ struct Window {
     int depth = 0;        // depth of the next root search
 };
 
-inline Window open(int iteration, bool have_expected, int expected, int inf) {
+// Half-width kStartHalfWidth + expected^2 / width_div (expected capped at kWidthScoreCap).
+inline Window open(int iteration, bool have_expected, int expected, int width_div, int inf) {
     Window w;
     w.depth = iteration;
     if (have_expected && iteration >= kFirstWindowDepth) {
-        w.half_width = kStartHalfWidth;
+        const int e = std::min(std::abs(expected), kWidthScoreCap);
+        w.half_width = kStartHalfWidth + e * e / width_div;
         w.lo = std::max(-inf, expected - w.half_width);
         w.hi = std::min(inf, expected + w.half_width);
     } else {
