@@ -19,6 +19,10 @@ A downloaded Linux binary needs to be made executable first, for example `chmod 
 If you are not sure which one your CPU supports, use the AVX2 build. The AVX-512 build does not run on a CPU
 without AVX-512 VNNI (it stops with an illegal-instruction error).
 
+Android ARM64 binaries can be built from **Actions → Build AndyBot Android ARM64 (NEON + DotProd)** in this fork.
+The `neon` artifact targets ARMv8-A and does not require DotProd; the separate `dotprod` artifact targets
+ARMv8.2-A and uses SDOT. Both embed `networks/andybot-1.0.nnue` from the repository, so keep that model in the fork.
+
 ## UCI options
 
 | Option | Default | Range | Meaning |
@@ -51,7 +55,7 @@ time from `networks/andybot-1.0.nnue`, so build from the repository root.
 
 - **Evaluation:** an NNUE network with HalfKAv2_hm-style input features (12 piece planes) and a 1024-wide accumulator per side, a pairwise
   product (1024 to 512 per side), and eight small output heads chosen by piece count, each with a skip connection.
-  Inference is quantised and uses AVX2 or AVX-512.
+  Inference is quantised and uses AVX2 or AVX-512 on x86, and NEON on Android ARM64; the DotProd build uses SDOT for the first projection.
 - **Search:** iterative-deepening principal-variation search with a lockless shared transposition table, null-move
   pruning, late-move reductions, singular extensions, futility and SEE pruning, history-based move ordering,
   correction histories, quiescence search, pondering and Lazy SMP.
