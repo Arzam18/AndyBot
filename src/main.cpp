@@ -36,7 +36,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define ANDYBOT_ARM_NEON 1
+#else
 #include <immintrin.h>
+#endif
 #include <iostream>
 #include <memory>
 #include <mutex>

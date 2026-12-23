@@ -97,7 +97,9 @@
     }
 
     inline void tt_prefetch(std::uint64_t h) const noexcept {
-        _mm_prefetch(reinterpret_cast<const char*>(&tt_[static_cast<std::size_t>(h) & tt_bucket_mask_]), _MM_HINT_T0);
+        if (tt_) {
+            __builtin_prefetch(&tt_[static_cast<std::size_t>(h) & tt_bucket_mask_], 0, 3);
+        }
     }
 
 

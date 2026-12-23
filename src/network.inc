@@ -72,10 +72,33 @@ struct NetworkWeights {
 };
 
 
+// IEEE-754 binary16 -> binary32 conversion. Scalar and architecture-neutral; this is
+// used during model loading/quantisation, not in the search hot path.
 inline float fp16_to_fp32(std::uint16_t h) {
-    const __m128i v = _mm_cvtsi32_si128(static_cast<int>(h));
-    const __m128 f  = _mm_cvtph_ps(v);
-    return _mm_cvtss_f32(f);
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    std::uint32_t exponent = (h >> 10) & 0x1fu;
+    std::uint32_t fraction = h & 0x03ffu;
+    std::uint32_t bits = 0;
+    if (exponent == 0) {
+        if (fraction == 0) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while ((fraction & 0x0400u) == 0) {
+                fraction <<= 1;
+                --e;
+            }
+            fraction &= 0x03ffu;
+            bits = sign | (static_cast<std::uint32_t>(e + 127) << 23) | (fraction << 13);
+        }
+    } else if (exponent == 0x1fu) {
+        bits = sign | 0x7f800000u | (fraction << 13);
+    } else {
+        bits = sign | ((exponent + 112u) << 23) | (fraction << 13);
+    }
+    float result;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
 }
 
 

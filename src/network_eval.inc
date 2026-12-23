@@ -52,6 +52,27 @@
                 _mm512_storeu_si512(out + base + 32 * k, v[k]);
             }
         }
+#elif defined(ANDYBOT_ARM_NEON)
+        // Eight independent 8-lane accumulators cover 64 int16 values per tile.
+        for (std::size_t base = 0; base < EMB_DIM; base += 64) {
+            int16x8_t v[8];
+            for (int k = 0; k < 8; ++k)
+                v[k] = vld1q_s16(entry + base + static_cast<std::size_t>(k) * 8);
+            for (int i = 0; i < n_sub; ++i) {
+                const std::int8_t* row = table + static_cast<std::size_t>(subs[i]) * EMB_DIM + base;
+                for (int k = 0; k < 8; ++k)
+                    v[k] = vsubq_s16(v[k], vmovl_s8(vld1_s8(row + k * 8)));
+            }
+            for (int i = 0; i < n_add; ++i) {
+                const std::int8_t* row = table + static_cast<std::size_t>(adds[i]) * EMB_DIM + base;
+                for (int k = 0; k < 8; ++k)
+                    v[k] = vaddq_s16(v[k], vmovl_s8(vld1_s8(row + k * 8)));
+            }
+            for (int k = 0; k < 8; ++k) {
+                vst1q_s16(entry + base + static_cast<std::size_t>(k) * 8, v[k]);
+                vst1q_s16(out + base + static_cast<std::size_t>(k) * 8, v[k]);
+            }
+        }
 #else
         // 8 ymm x 16 lanes = 128 int16 per tile, 8 tiles.
         for (std::size_t base = 0; base < EMB_DIM; base += 128) {
@@ -171,6 +192,26 @@
                 _mm512_storeu_si512(reinterpret_cast<void*>(dst.data() + j), value);
             }
         }
+#elif defined(ANDYBOT_ARM_NEON)
+        for (; j + 16 <= EMB_DIM; j += 16) {
+            const int8x16_t rem8 = vld1q_s8(removed + j);
+            const int8x16_t add8 = vld1q_s8(added + j);
+            const int16x8_t rem_lo = vmovl_s8(vget_low_s8(rem8));
+            const int16x8_t rem_hi = vmovl_s8(vget_high_s8(rem8));
+            const int16x8_t add_lo = vmovl_s8(vget_low_s8(add8));
+            const int16x8_t add_hi = vmovl_s8(vget_high_s8(add8));
+            int16x8_t lo = vsubq_s16(vld1q_s16(src.data() + j), rem_lo);
+            int16x8_t hi = vsubq_s16(vld1q_s16(src.data() + j + 8), rem_hi);
+            lo = vaddq_s16(lo, add_lo);
+            hi = vaddq_s16(hi, add_hi);
+            if (captured != nullptr) {
+                const int8x16_t cap8 = vld1q_s8(captured + j);
+                lo = vsubq_s16(lo, vmovl_s8(vget_low_s8(cap8)));
+                hi = vsubq_s16(hi, vmovl_s8(vget_high_s8(cap8)));
+            }
+            vst1q_s16(dst.data() + j, lo);
+            vst1q_s16(dst.data() + j + 8, hi);
+        }
 #else
         if (captured != nullptr) {
             for (; j + 16 <= EMB_DIM; j += 16) {
@@ -196,7 +237,12 @@
             }
         }
 #endif
-        static_assert(EMB_DIM % 32 == 0, "the vector loops above cover the whole accumulator");
+        for (; j < EMB_DIM; ++j) {
+            int value = static_cast<int>(src[j]) - static_cast<int>(removed[j])
+                      + static_cast<int>(added[j]);
+            if (captured != nullptr) value -= static_cast<int>(captured[j]);
+            dst[j] = static_cast<std::int16_t>(value);
+        }
     }
 
     bool build_child_acc_from_parent(const EvalAccumulator& parent, const Board& child, const Undo& u, EvalAccumulator& out) {
@@ -345,6 +391,35 @@
         };
         make_pairs16(us_src, x_q8.data());
         make_pairs16(them_src, x_q8.data() + PAIRWISE_HALF);
+#elif defined(ANDYBOT_ARM_NEON)
+        const int16x8_t zero = vdupq_n_s16(0);
+        const int16x8_t clip = vdupq_n_s16(w.pair_clip);
+        const int16x8_t mult = vdupq_n_s16(w.pair_mult);
+        const int16x8_t max_u7 = vdupq_n_s16(127);
+        const auto make_pairs16 = [&](const AccumulatorArray& source, std::uint8_t* destination) {
+            for (std::size_t j = 0; j < PAIRWISE_HALF; j += 16) {
+                const int16x8_t a0 = vminq_s16(vmaxq_s16(vld1q_s16(source.data() + j), zero), clip);
+                const int16x8_t a1 = vminq_s16(vmaxq_s16(vld1q_s16(source.data() + j + 8), zero), clip);
+                const int16x8_t b0 = vminq_s16(vmaxq_s16(
+                    vld1q_s16(source.data() + j + PAIRWISE_HALF), zero), clip);
+                const int16x8_t b1 = vminq_s16(vmaxq_s16(
+                    vld1q_s16(source.data() + j + PAIRWISE_HALF + 8), zero), clip);
+                const int16x8_t q0 = vminq_s16(vqrdmulhq_s16(vmulq_s16(a0, b0), mult), max_u7);
+                const int16x8_t q1 = vminq_s16(vqrdmulhq_s16(vmulq_s16(a1, b1), mult), max_u7);
+                const uint8x16_t packed = vcombine_u8(vqmovun_s16(q0), vqmovun_s16(q1));
+                vst1q_u8(destination + j, packed);
+                const std::size_t first_group =
+                    static_cast<std::size_t>(destination - x_q8.data()) / 4 + j / 4;
+                for (std::size_t k = 0; k < 4; ++k) {
+                    std::uint32_t group_value = 0;
+                    std::memcpy(&group_value, destination + j + k * 4, sizeof(group_value));
+                    if (group_value != 0) nnz_index[nnz_count++] =
+                        static_cast<std::uint32_t>(first_group + k);
+                }
+            }
+        };
+        make_pairs16(us_src, x_q8.data());
+        make_pairs16(them_src, x_q8.data() + PAIRWISE_HALF);
 #else
         // AVX2 form of the AVX-512 pairwise path (same ops per lane), 32 channels per step.
         const __m256i lo = _mm256_setzero_si256();
@@ -419,6 +494,49 @@
             t = _mm512_fmadd_ps(_mm512_mul_ps(s0, s0), _mm512_loadu_ps(O + 96), t);
             u = _mm512_fmadd_ps(_mm512_mul_ps(s1, s1), _mm512_loadu_ps(O + 112), u);
             const float value = hd.out_bias + _mm512_reduce_add_ps(_mm512_add_ps(t, u));
+#elif defined(ANDYBOT_ARM_NEON)
+            const float32x4_t zero = vdupq_n_f32(0.0f);
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            alignas(16) float first[64];
+            for (int i = 0; i < 32; i += 4) {
+                const float32x4_t h = vminq_f32(vmaxq_f32(vld1q_f32(h2.data() + i), zero), one);
+                vst1q_f32(first + i, h);
+                vst1q_f32(first + 32 + i, vmulq_f32(h, h));
+            }
+
+            // Four independent accumulation chains per four-output tile limit dependency depth.
+            alignas(16) float second[32];
+            const float* W = hd.l2_weights_t.data();
+            for (int q = 0; q < 8; ++q) {
+                float32x4_t sum0 = vld1q_f32(hd.l2_bias.data() + q * 4);
+                float32x4_t sum1 = zero, sum2 = zero, sum3 = zero;
+                for (int i = 0; i < 64; i += 4) {
+                    const float x0 = first[i + 0], x1 = first[i + 1];
+                    const float x2 = first[i + 2], x3 = first[i + 3];
+                    sum0 = vfmaq_n_f32(sum0, vld1q_f32(W + (i + 0) * 32 + q * 4), x0);
+                    sum1 = vfmaq_n_f32(sum1, vld1q_f32(W + (i + 1) * 32 + q * 4), x1);
+                    sum2 = vfmaq_n_f32(sum2, vld1q_f32(W + (i + 2) * 32 + q * 4), x2);
+                    sum3 = vfmaq_n_f32(sum3, vld1q_f32(W + (i + 3) * 32 + q * 4), x3);
+                }
+                float32x4_t sv = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
+                sv = vminq_f32(vmaxq_f32(sv, zero), one);
+                vst1q_f32(second + q * 4, sv);
+            }
+
+            // Skip connection and the squared activations form the four 32-wide output groups.
+            const float* O = hd.out_weights.data();
+            float32x4_t total = zero;
+            for (int i = 0; i < 32; i += 4) {
+                const float32x4_t h = vminq_f32(vmaxq_f32(vld1q_f32(h2.data() + i), zero), one);
+                const float32x4_t h_sq = vmulq_f32(h, h);
+                const float32x4_t sv = vld1q_f32(second + i);
+                const float32x4_t sv_sq = vmulq_f32(sv, sv);
+                total = vfmaq_f32(total, h, vld1q_f32(O + i));
+                total = vfmaq_f32(total, h_sq, vld1q_f32(O + 32 + i));
+                total = vfmaq_f32(total, sv, vld1q_f32(O + 64 + i));
+                total = vfmaq_f32(total, sv_sq, vld1q_f32(O + 96 + i));
+            }
+            const float value = hd.out_bias + vaddvq_f32(total);
 #else
             const __m256 z = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
             __m256 h[4];

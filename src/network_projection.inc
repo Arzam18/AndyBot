@@ -2,19 +2,59 @@
 //
 // AndyBot is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
 // License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
-// later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
-// implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+// later version. AndyBot is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+// the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
 // (the LICENSE file) for details. Credits to the engines AndyBot builds on are in README.md.
 
-#if !ANDYBOT_AVX512
-// NNZ_LUT8[mask] = positions of the set bits of an 8-bit mask (padded), for building the non-zero group list.
+// NNZ_LUT8[mask] = positions of the set bits of an 8-bit mask, for the AVX2 sparse kernel.
+#if !ANDYBOT_AVX512 && !defined(ANDYBOT_ARM_NEON)
 alignas(32) static const std::array<std::array<std::int32_t, 8>, 256> NNZ_LUT8 = [] {
     std::array<std::array<std::int32_t, 8>, 256> t{};
-    for (int m = 0; m < 256; ++m) { int k = 0; for (int b = 0; b < 8; ++b) if (m & (1 << b)) t[m][k++] = b; }
+    for (int m = 0; m < 256; ++m) {
+        int k = 0;
+        for (int b = 0; b < 8; ++b) if (m & (1 << b)) t[m][k++] = b;
+    }
     return t;
 }();
-// Integer first-layer projection (1024 -> 32), then per-output scale, bias and ReLU. Only the groups of four
-// inputs listed in idx (the non-zero ones) are visited; skipped groups would add 0, so the result is exact.
+#endif
+
+#if defined(ANDYBOT_ARM_NEON)
+// Sparse 1024 -> 32 projection. Inputs are unsigned Q7 bytes (0..127), so their
+// signed reinterpretation is exact. DotProd builds use SDOT; baseline ARMv8-A
+// uses widening multiply and pairwise additions without requiring DotProd.
+void project_l1(const std::int8_t* weights, const std::uint8_t* x, const std::uint32_t* idx,
+                int n, const float* scales, const float* bias, float* out) {
+    int32x4_t acc[8];
+    for (int k = 0; k < 8; ++k) acc[k] = vdupq_n_s32(0);
+    for (int i = 0; i < n; ++i) {
+        const std::uint32_t group = idx[i];
+        std::uint32_t packed = 0;
+        std::memcpy(&packed, x + static_cast<std::size_t>(group) * 4, sizeof(packed));
+        const int8x16_t input = vreinterpretq_s8_u32(vdupq_n_u32(packed));
+        const std::int8_t* row = weights + static_cast<std::size_t>(group) * 128;
+        for (int k = 0; k < 8; ++k) {
+            const int8x16_t w = vld1q_s8(row + k * 16);
+#if defined(__ARM_FEATURE_DOTPROD)
+            acc[k] = vdotq_s32(acc[k], input, w);
+#else
+            const int16x8_t lo = vmull_s8(vget_low_s8(input), vget_low_s8(w));
+            const int16x8_t hi = vmull_s8(vget_high_s8(input), vget_high_s8(w));
+            const int32x4_t pair_lo = vpaddlq_s16(lo);
+            const int32x4_t pair_hi = vpaddlq_s16(hi);
+            acc[k] = vaddq_s32(acc[k], vpaddq_s32(pair_lo, pair_hi));
+#endif
+        }
+    }
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 8; ++k) {
+        const int o = k * 4;
+        float32x4_t value = vmulq_n_f32(vcvtq_f32_s32(acc[k]), 1.0f / 127.0f);
+        value = vmulq_f32(value, vld1q_f32(scales + o));
+        value = vaddq_f32(value, vld1q_f32(bias + o));
+        vst1q_f32(out + o, vmaxq_f32(zero, value));
+    }
+}
+#elif !ANDYBOT_AVX512
 void project_l1(const std::int8_t* weights, const std::uint8_t* x, const std::uint32_t* idx,
                 int n, const float* scales, const float* bias, float* out) {
     __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
