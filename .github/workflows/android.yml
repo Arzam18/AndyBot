@@ -1,0 +1,41 @@
+name: Build AndyBot Android ARM64 (NEON + DotProd)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Android ARM64 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: neon
+          - variant: dotprod
+    steps:
+      - name: Checkout source and NNUE model
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Android NDK r27c
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools ndk;27.2.12479018'
+
+      - name: Build and verify
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          bash scripts/build-android.sh "${{ matrix.variant }}"
+
+      - name: Upload Android engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndyBot-1.1-Android-ARM64-${{ matrix.variant }}
+          path: dist/andybot-1.1-android-arm64-${{ matrix.variant }}
+          if-no-files-found: error
+          retention-days: 30
